@@ -18,6 +18,7 @@ from functools import partial, wraps
 from ipaddress import ip_address
 from math import ceil
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlparse
 
 from aiofiles.os import wrap
 from aiohttp import web
@@ -54,6 +55,7 @@ from music_assistant.constants import (
     CONF_ENTRY_LOG_LEVEL,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
+    CONF_PUBLISH_BASE_URL,
     CONF_PUBLISH_IP,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
@@ -577,6 +579,16 @@ class StreamsController(CoreController):
                 advanced=True,
                 requires_reload=True,
                 validate=_is_valid_publish_ip,
+            ),
+            ConfigEntry(
+                key=CONF_PUBLISH_BASE_URL,
+                type=ConfigEntryType.STRING,
+                default_value=None,
+                required=False,
+                category="generic",
+                advanced=True,
+                requires_reload=True,
+                validate=_is_valid_publish_base_url,
             ),
             ConfigEntry(
                 key=CONF_BIND_PORT,
@@ -3485,7 +3497,16 @@ class StreamsController(CoreController):
         )
         # the single address players are handed, taken from the top of the ranked list
         self.publish_ip = self._publish_addresses[0]
-        self._base_url = f"http://{format_ip_for_url(self.publish_ip)}:{self.publish_port}"
+        # publish_base_url, when set, overrides the generated URL entirely so operators
+        # can place the stream server behind a reverse proxy (TLS, friendly hostname,
+        # different port). publish_ip stays an IP for mDNS/AirPlay discovery.
+        configured_base_url: ConfigValueType = self.mass.config.get_raw_core_config_value(
+            self.domain, CONF_PUBLISH_BASE_URL, ""
+        )
+        if configured_base_url and _is_valid_publish_base_url(configured_base_url):
+            self._base_url = str(configured_base_url).rstrip("/")
+        else:
+            self._base_url = f"http://{format_ip_for_url(self.publish_ip)}:{self.publish_port}"
 
     async def _handle_info_request(self, request: web.Request) -> web.Response:
         """Answer a reachability probe with this server's id."""
@@ -3862,3 +3883,36 @@ def _source_read_out(queue_item: QueueItem, mix: MixedTrack | None) -> bool:
     assert queue_item.streamdetails is not None
     buffer = queue_item.streamdetails.buffer
     return buffer is not None and buffer.eof and not buffer.has_error
+
+
+def _is_valid_publish_base_url(value: ConfigValueType) -> bool:
+    """
+    Return whether a configured publish_base_url value is usable.
+
+    An empty value (unset) is allowed and means the default http://<publish_ip>:
+    <bind_port> URL is used. A non-empty value must be an http(s) scheme + host
+    URL with no path (other than '/'), no query, and no fragment.
+    """
+    if not value:
+        return True
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if not parsed.netloc:
+        return False
+    if parsed.path and parsed.path != "/":
+        return False
+    return not (parsed.query or parsed.fragment)
+
+
+def _root_cause(err: BaseException) -> BaseException:
+    """Return the deepest error in a chain of re-raises that still says something."""
+    # a bare TimeoutError() ends plenty of chains: taking it would report nothing
+    deepest = err
+    while (cause := err.__cause__) is not None:
+        err = cause
+        if str(err):
+            deepest = err
+    return deepest
