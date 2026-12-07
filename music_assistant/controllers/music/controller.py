@@ -3203,76 +3203,98 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         providers: list[str] | None = None,
     ) -> SearchResults | None:
         """
-        Handle a search query that is a streaming provider public shareable URL.
+        Handle a search query that is a provider's public shareable URL or URI.
 
-        Returns None if the query is not such a URL and a regular search must be done.
-        Returns an empty SearchResults when the URL is a shareable URL but the
-        caller's media_types or providers filter excludes it.
+        Returns None if no provider claims the query and a regular text search
+        must be done. Returns a (possibly empty) SearchResults when the query
+        was claimed — the regular text search would give meaningless results
+        against a URL and should not run.
+
+        Any configured provider may claim any URL: a provider's
+        :meth:`~music_assistant.models.music_provider.MusicProvider.claims_shareable_url`
+        is the source of truth, not the URL's own service domain. When
+        multiple providers claim the same URL, each resolves independently
+        and contributes a separate item to the result — on a per-provider-
+        scoped search (the frontend's progressive-search dispatch) that lets
+        each provider's own tab show its own rendering of the shared item.
         """
-        try:
-            media_type, provider_instance_id_or_domain, item_id = await parse_uri(
-                search_query, validate_id=True
-            )
-        except InvalidProviderURI:
+        requested = set(providers) if providers is not None else None
+        claimants: list[tuple[MusicProvider, MediaType, str]] = []
+        any_in_scope = False
+        for provider in self.mass.providers:
+            if not isinstance(provider, MusicProvider):
+                continue
+            if requested is not None and (
+                provider.instance_id not in requested
+                and provider.domain not in requested
+            ):
+                continue
+            any_in_scope = True
+            try:
+                claim = await provider.claims_shareable_url(search_query)
+            except Exception:
+                # A provider that raises on URL identification must not stop
+                # the others; it just doesn't get to resolve this one.
+                self.logger.exception(
+                    "Provider %s raised during claims_shareable_url(%r); ignoring",
+                    provider.instance_id,
+                    search_query,
+                )
+                continue
+            if claim is not None:
+                claimants.append((provider, claim[0], claim[1]))
+
+        if not claimants:
+            # Nothing claimed this query. If the query shape still parses as a
+            # URL for a legacy-whitelisted service, surface the malformed-id
+            # warning the old path raised so a bad share URL still reads as
+            # such in the server log; otherwise signal "not a URL" and let
+            # the regular text-search path run.
+            if any_in_scope:
+                try:
+                    await parse_uri(search_query, validate_id=True)
+                except InvalidProviderURI:
+                    return None
+                except InvalidProviderID as err:
+                    self.logger.warning("%s", str(err))
+                    return SearchResults()
             return None
-        except InvalidProviderID as err:
-            self.logger.warning("%s", str(err))
-            return SearchResults()
-        if provider_instance_id_or_domain not in PROVIDERS_WITH_SHAREABLE_URLS:
-            return None
-        # A URL that resolves to e.g. a playlist must not come back when the
-        # caller only asked for tracks.
-        if media_type not in media_types:
-            return SearchResults()
-        # The frontend's progressive search dispatches one music/search per
-        # target provider; without this guard every one of those scoped calls
-        # returned the resolved item, turning one pasted URL into N duplicates.
-        # Resolve on the one scoped call whose target matches the URL's
-        # provider; return empty on the others. On a multi-account install we
-        # pick an instance that is both in the requested scope and serves the
-        # URL's domain, so a request scoped to a second account is answered by
-        # that account's instance (not whichever one get_provider happens to
-        # select first).
-        if providers is not None:
-            requested = set(providers)
-            matching = next(
-                (
-                    prov
-                    for prov in self.mass.providers
-                    if prov.domain == provider_instance_id_or_domain
-                    and (prov.instance_id in requested or prov.domain in requested)
-                ),
-                None,
-            )
-            if matching is None:
-                return SearchResults()
-            # scope the lookup to the matched instance so get_item resolves
-            # against that account, not the default domain lookup
-            provider_instance_id_or_domain = matching.instance_id
-        try:
-            item = await self.get_item(
-                media_type=media_type,
-                item_id=item_id,
-                provider_instance_id_or_domain=provider_instance_id_or_domain,
-            )
-        except MusicAssistantError as err:
-            self.logger.warning("%s", str(err))
-            return SearchResults()
-        if media_type == MediaType.ARTIST:
-            return SearchResults(artists=[cast("Artist", item)])
-        if media_type == MediaType.ALBUM:
-            return SearchResults(albums=[cast("Album", item)])
-        if media_type == MediaType.TRACK:
-            return SearchResults(tracks=[cast("Track", item)])
-        if media_type == MediaType.PLAYLIST:
-            return SearchResults(playlists=[cast("Playlist", item)])
-        if media_type == MediaType.AUDIOBOOK:
-            return SearchResults(audiobooks=[cast("Audiobook", item)])
-        if media_type == MediaType.PODCAST:
-            return SearchResults(podcasts=[cast("Podcast", item)])
-        if media_type == MediaType.RADIO:
-            return SearchResults(radio=[cast("Radio", item)])
-        return SearchResults()
+
+        results = SearchResults()
+        for provider, media_type, item_id in claimants:
+            # A URL that resolves to e.g. a playlist must not come back when
+            # the caller only asked for tracks.
+            if media_type not in media_types:
+                continue
+            try:
+                item = await self.get_item(
+                    media_type=media_type,
+                    item_id=item_id,
+                    provider_instance_id_or_domain=provider.instance_id,
+                )
+            except MusicAssistantError as err:
+                self.logger.warning(
+                    "Provider %s could not resolve shareable URL %s: %s",
+                    provider.instance_id,
+                    search_query,
+                    err,
+                )
+                continue
+            if media_type == MediaType.ARTIST:
+                results.artists.append(cast("Artist", item))
+            elif media_type == MediaType.ALBUM:
+                results.albums.append(cast("Album", item))
+            elif media_type == MediaType.TRACK:
+                results.tracks.append(cast("Track", item))
+            elif media_type == MediaType.PLAYLIST:
+                results.playlists.append(cast("Playlist", item))
+            elif media_type == MediaType.AUDIOBOOK:
+                results.audiobooks.append(cast("Audiobook", item))
+            elif media_type == MediaType.PODCAST:
+                results.podcasts.append(cast("Podcast", item))
+            elif media_type == MediaType.RADIO:
+                results.radio.append(cast("Radio", item))
+        return results
 
     async def _search_provider(
         self,

@@ -483,6 +483,54 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         """Get full track details by id."""
         raise NotImplementedError
 
+    async def claims_shareable_url(
+        self, url_or_uri: str
+    ) -> tuple[MediaType, str] | None:
+        """
+        Return ``(media_type, item_id)`` if this provider resolves the given URL/URI.
+
+        Called by the search controller when the user pastes a URL or a service
+        URI into the search box. Any provider — not only the one whose own
+        domain matches the URL's service — may claim a URL: a community
+        provider that renders another service's public catalog (e.g. plays
+        Spotify URLs via YouTube) returns ``(MediaType.PLAYLIST, "388cO…")``
+        for a Spotify playlist URL.
+
+        Multiple configured providers may claim the same URL; each is resolved
+        independently, so the user sees one search result per claimant (e.g.
+        both an authenticated Spotify account's copy of the playlist AND a
+        community provider's rendering of it).
+
+        The default implementation claims URLs whose own domain the legacy
+        :data:`~music_assistant.constants.PROVIDERS_WITH_SHAREABLE_URLS`
+        whitelist serves and whose shape :func:`parse_uri` recognises, so
+        built-in streaming providers claim their own URLs with no extra code.
+        Override to claim URLs of other services.
+
+        :param url_or_uri: The string pasted into search; typically ``https://…``
+            or a service URI (``spotify:playlist:…``).
+        :return: ``(media_type, item_id)`` that this provider's :meth:`get_item`
+            can resolve, or ``None`` when the URL is not one this provider
+            handles.
+        """
+        # Imported here to avoid a module-level dependency on the constants
+        # module (which imports from music_assistant.models.*, so a top-level
+        # import would be a cycle).
+        from music_assistant.constants import PROVIDERS_WITH_SHAREABLE_URLS
+        from music_assistant.helpers.uri import parse_uri
+
+        if self.domain not in PROVIDERS_WITH_SHAREABLE_URLS:
+            return None
+        try:
+            media_type, provider_domain, item_id = await parse_uri(
+                url_or_uri, validate_id=True
+            )
+        except (InvalidDataError, MusicAssistantError):
+            return None
+        if provider_domain != self.domain:
+            return None
+        return media_type, item_id
+
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
         """Get full audiobook details by id."""
         raise NotImplementedError
