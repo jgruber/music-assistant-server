@@ -82,6 +82,7 @@ _FUNDING_TAGS = frozenset(f"{{{namespace}}}funding" for namespace in _PODCAST_NA
 _GUID_TAGS = frozenset(f"{{{namespace}}}guid" for namespace in _PODCAST_NAMESPACES)
 _LOCATION_TAGS = frozenset(f"{{{namespace}}}location" for namespace in _PODCAST_NAMESPACES)
 _SOUNDBITE_TAGS = frozenset(f"{{{namespace}}}soundbite" for namespace in _PODCAST_NAMESPACES)
+_LICENSE_TAGS = frozenset(f"{{{namespace}}}license" for namespace in _PODCAST_NAMESPACES)
 
 # defaults for the parsed-feed cache shared by the podcast providers
 CACHE_CATEGORY_PODCAST_FEED = 0
@@ -273,6 +274,9 @@ def parse_podcast(
         mass_podcast.add_external_id(ExternalID.PODCAST_GUID, podcast_guid)
     if location := parsed_feed.get("location"):
         mass_podcast.metadata.location = PodcastLocation(**location)
+    if license_info := parsed_feed.get("license"):
+        mass_podcast.metadata.license = license_info["identifier"]
+        mass_podcast.metadata.license_url = license_info.get("url")
     language = parsed_feed.get("language")
     if language is not None:
         mass_podcast.metadata.languages = UniqueList([language])
@@ -519,6 +523,11 @@ def parse_podcast_episode(
             (PodcastSoundbite(**entry) for entry in episode_soundbites),
             key=lambda s: s.start_time,
         )
+
+    # Podcasting 2.0 podcast:license, item-level overrides the show-level default
+    if episode_license := episode.get("license"):
+        mass_episode.metadata.license = episode_license["identifier"]
+        mass_episode.metadata.license_url = episode_license.get("url")
 
     # inline chapters (Podlove Simple Chapters, parsed by podcastparser)
     if chapters := episode.get("chapters"):
@@ -802,6 +811,10 @@ def _extract_channel_namespace_tags(
             if location := _location_from_element(child):
                 parsed["location"] = location
             continue
+        if child.tag in _LICENSE_TAGS:
+            if license_info := _license_from_element(child):
+                parsed["license"] = license_info
+            continue
         if child.tag not in _FUNDING_TAGS:
             continue
         url = (child.get("url") or "").strip()
@@ -813,6 +826,22 @@ def _extract_channel_namespace_tags(
         funding.append(funding_entry)
     if funding:
         parsed["funding"] = funding
+
+
+def _license_from_element(element: Element) -> dict[str, str] | None:
+    """
+    Return the <podcast:license> payload (identifier plus optional url), or None.
+
+    The spec requires a non-empty inner text (an SPDX id or a publisher-defined name). The
+    url attribute is optional and points at the full license text.
+    """
+    identifier = (element.text or "").strip()
+    if not identifier:
+        return None
+    payload: dict[str, str] = {"identifier": identifier}
+    if url := (element.get("url") or "").strip():
+        payload["url"] = url
+    return payload
 
 
 def _location_from_element(element: Element) -> dict[str, str] | None:
@@ -839,47 +868,43 @@ def _extract_episode_namespace_tags(
 ) -> None:
     """Pull per-episode podcast-namespace tags from the raw feed and attach them to episodes."""
     # podcastparser reorders and filters the items, so they are matched on its guid
-    transcripts_by_guid: dict[str, list[dict[str, str]]] = {}
-    chapters_by_guid: dict[str, str] = {}
-    location_by_guid: dict[str, dict[str, str]] = {}
-    soundbites_by_guid: dict[str, list[dict[str, Any]]] = {}
+    tags_by_guid: dict[str, dict[str, Any]] = {}
     for item in channel.iter("item"):
         tags = _extract_item_namespace_tags(feed_url, item)
         if not any(tags.values()) or not (guid := _podcastparser_guid(feed_url, item)):
             continue
-        if tags["transcripts"]:
-            transcripts_by_guid[guid] = tags["transcripts"]
-        if tags["chapters_url"]:
-            chapters_by_guid[guid] = tags["chapters_url"]
-        if tags["location"]:
-            location_by_guid[guid] = tags["location"]
-        if tags["soundbites"]:
-            soundbites_by_guid[guid] = tags["soundbites"]
+        tags_by_guid[guid] = tags
 
     for episode in parsed.get("episodes", []):
-        guid = episode.get("guid", "")
-        if episode_transcripts := transcripts_by_guid.get(guid):
-            episode["transcripts"] = episode_transcripts
-        if not episode.get("chapters_json_url") and (chapters_url := chapters_by_guid.get(guid)):
-            episode["chapters_json_url"] = chapters_url
-        if episode_location := location_by_guid.get(guid):
-            episode["location"] = episode_location
-        if episode_soundbites := soundbites_by_guid.get(guid):
-            episode["soundbites"] = episode_soundbites
+        episode_tags = tags_by_guid.get(episode.get("guid", ""))
+        if not episode_tags:
+            continue
+        if episode_tags["transcripts"]:
+            episode["transcripts"] = episode_tags["transcripts"]
+        # chapters_json_url from an Atom-style extension still wins over the raw-feed path
+        if episode_tags["chapters_url"] and not episode.get("chapters_json_url"):
+            episode["chapters_json_url"] = episode_tags["chapters_url"]
+        if episode_tags["location"]:
+            episode["location"] = episode_tags["location"]
+        if episode_tags["soundbites"]:
+            episode["soundbites"] = episode_tags["soundbites"]
+        if episode_tags["license"]:
+            episode["license"] = episode_tags["license"]
 
 
 def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]:
     """
     Pull every podcast-namespace tag we care about out of a single <item>.
 
-    Returns a dict with keys 'transcripts', 'chapters_url', 'location', 'soundbites'; each is
-    None/empty when the item did not declare that tag. The caller decides what to do with the
-    bundle and whether to pair it with the podcastparser guid.
+    Returns a dict keyed by the field names the attach loop uses. Each value is None/empty
+    when the item did not declare that tag. The caller decides what to do with the bundle
+    and whether to pair it with the podcastparser guid.
     """
     transcripts: list[dict[str, str]] = []
     chapters_url: str | None = None
     location: dict[str, str] | None = None
     soundbites: list[dict[str, Any]] = []
+    license_info: dict[str, str] | None = None
     for child in item:
         if child.tag in _LOCATION_TAGS:
             if loc := _location_from_element(child):
@@ -888,6 +913,10 @@ def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]
         if child.tag in _SOUNDBITE_TAGS:
             if soundbite := _soundbite_from_element(child):
                 soundbites.append(soundbite)
+            continue
+        if child.tag in _LICENSE_TAGS:
+            if lic := _license_from_element(child):
+                license_info = lic
             continue
         url = child.get("url")
         if not url:
@@ -908,6 +937,7 @@ def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]
         "chapters_url": chapters_url,
         "location": location,
         "soundbites": soundbites,
+        "license": license_info,
     }
 
 
