@@ -23,6 +23,7 @@ from music_assistant_models.media_items import (
     MediaItemTranscriptCue,
     Podcast,
     PodcastEpisode,
+    PodcastLocation,
     ProviderMapping,
     UniqueList,
 )
@@ -78,6 +79,7 @@ _TRANSCRIPT_TAGS = frozenset(f"{{{namespace}}}transcript" for namespace in _PODC
 _CHAPTERS_TAGS = frozenset(f"{{{namespace}}}chapters" for namespace in _PODCAST_NAMESPACES)
 _FUNDING_TAGS = frozenset(f"{{{namespace}}}funding" for namespace in _PODCAST_NAMESPACES)
 _GUID_TAGS = frozenset(f"{{{namespace}}}guid" for namespace in _PODCAST_NAMESPACES)
+_LOCATION_TAGS = frozenset(f"{{{namespace}}}location" for namespace in _PODCAST_NAMESPACES)
 
 # defaults for the parsed-feed cache shared by the podcast providers
 CACHE_CATEGORY_PODCAST_FEED = 0
@@ -267,6 +269,8 @@ def parse_podcast(
     # Podcasting 2.0 podcast:guid is a UUIDv5 that stays stable across feed URLs
     if podcast_guid := parsed_feed.get("podcast_guid"):
         mass_podcast.add_external_id(ExternalID.PODCAST_GUID, podcast_guid)
+    if location := parsed_feed.get("location"):
+        mass_podcast.metadata.location = PodcastLocation(**location)
     language = parsed_feed.get("language")
     if language is not None:
         mass_podcast.metadata.languages = UniqueList([language])
@@ -502,6 +506,10 @@ def parse_podcast_episode(
     # hosts/guests (podcast:person), mapped to performer names
     if performers := parse_podcast_persons(episode.get("persons")):
         mass_episode.metadata.performers = set(performers)
+
+    # Podcasting 2.0 podcast:location for this episode (not the show as a whole)
+    if episode_location := episode.get("location"):
+        mass_episode.metadata.location = PodcastLocation(**episode_location)
 
     # inline chapters (Podlove Simple Chapters, parsed by podcastparser)
     if chapters := episode.get("chapters"):
@@ -781,6 +789,10 @@ def _extract_channel_namespace_tags(
             if guid_text := (child.text or "").strip():
                 parsed["podcast_guid"] = guid_text
             continue
+        if child.tag in _LOCATION_TAGS:
+            if location := _location_from_element(child):
+                parsed["location"] = location
+            continue
         if child.tag not in _FUNDING_TAGS:
             continue
         url = (child.get("url") or "").strip()
@@ -794,6 +806,25 @@ def _extract_channel_namespace_tags(
         parsed["funding"] = funding
 
 
+def _location_from_element(element: Element) -> dict[str, str] | None:
+    """
+    Return the <podcast:location> payload (name, geo, osm) as a dict, or None.
+
+    The spec requires non-empty inner text (the display name); the geo and osm attributes
+    are optional structured hints for geocoding. An element with only whitespace text
+    carries nothing useful, so it is dropped.
+    """
+    name = (element.text or "").strip()
+    if not name:
+        return None
+    payload: dict[str, str] = {"name": name}
+    if geo := (element.get("geo") or "").strip():
+        payload["geo"] = geo
+    if osm := (element.get("osm") or "").strip():
+        payload["osm"] = osm
+    return payload
+
+
 def _extract_episode_namespace_tags(
     feed_url: str, channel: Element, parsed: dict[str, Any]
 ) -> None:
@@ -801,10 +832,16 @@ def _extract_episode_namespace_tags(
     # podcastparser reorders and filters the items, so they are matched on its guid
     transcripts_by_guid: dict[str, list[dict[str, str]]] = {}
     chapters_by_guid: dict[str, str] = {}
+    location_by_guid: dict[str, dict[str, str]] = {}
     for item in channel.iter("item"):
         transcripts: list[dict[str, str]] = []
         chapters_url: str | None = None
+        item_location: dict[str, str] | None = None
         for child in item:
+            if child.tag in _LOCATION_TAGS:
+                if location := _location_from_element(child):
+                    item_location = location
+                continue
             url = child.get("url")
             if not url:
                 continue
@@ -819,12 +856,16 @@ def _extract_episode_namespace_tags(
             if language := child.get("language"):
                 entry["language"] = language
             transcripts.append(entry)
-        if not (transcripts or chapters_url) or not (guid := _podcastparser_guid(feed_url, item)):
+        if not (transcripts or chapters_url or item_location) or not (
+            guid := _podcastparser_guid(feed_url, item)
+        ):
             continue
         if transcripts:
             transcripts_by_guid[guid] = transcripts
         if chapters_url:
             chapters_by_guid[guid] = chapters_url
+        if item_location:
+            location_by_guid[guid] = item_location
 
     for episode in parsed.get("episodes", []):
         guid = episode.get("guid", "")
@@ -832,6 +873,8 @@ def _extract_episode_namespace_tags(
             episode["transcripts"] = episode_transcripts
         if not episode.get("chapters_json_url") and (chapters_url := chapters_by_guid.get(guid)):
             episode["chapters_json_url"] = chapters_url
+        if episode_location := location_by_guid.get(guid):
+            episode["location"] = episode_location
 
 
 def _podcastparser_guid(feed_url: str, item: Element) -> str | None:

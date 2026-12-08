@@ -11,7 +11,7 @@ import pytest
 from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
 from music_assistant_models.enums import ExternalID, LinkType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
-from music_assistant_models.media_items import MediaItemLink
+from music_assistant_models.media_items import MediaItemLink, PodcastLocation
 
 from music_assistant.helpers.podcast_parsers import (
     _MAX_TRANSCRIPT_BYTES,
@@ -409,6 +409,96 @@ def test_inject_funding_tag_recognises_legacy_namespaces() -> None:
     assert _parse_funding_from_feed(feed) == [
         {"url": "https://example.com/donate", "label": "Donate"}
     ]
+
+
+# --- Podcasting 2.0 podcast:location --------------------------------------------------------
+
+
+def test_channel_location_populates_podcast_metadata() -> None:
+    """A channel-level <podcast:location> is parsed into mass_podcast.metadata.location."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "location": {
+                "name": "Austin, TX",
+                "geo": "geo:30.2672,-97.7431",
+                "osm": "R113314",
+            },
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.location == PodcastLocation(
+        name="Austin, TX", geo="geo:30.2672,-97.7431", osm="R113314"
+    )
+
+
+def test_episode_location_populates_episode_metadata() -> None:
+    """An item-level <podcast:location> is parsed into the episode's metadata.location."""
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Ep 1",
+            "enclosures": [{"url": "https://example.com/e1.mp3"}],
+            "location": {"name": "On the road"},
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.metadata.location == PodcastLocation(name="On the road")
+
+
+def test_inject_channel_location_reads_name_geo_osm() -> None:
+    """A raw <podcast:location> tag under <channel> is extracted with all three fields."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:location geo="geo:30.2672,-97.7431" osm="R113314">Austin, TX</podcast:location>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["location"] == {
+        "name": "Austin, TX",
+        "geo": "geo:30.2672,-97.7431",
+        "osm": "R113314",
+    }
+
+
+def test_inject_episode_location_attaches_by_guid() -> None:
+    """A per-item <podcast:location> rides onto the matching episode by guid."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <item>
+      <title>Ep 1</title>
+      <guid isPermaLink="false">ep-1</guid>
+      <enclosure url="https://example.com/e1.mp3" length="100" type="audio/mpeg"/>
+      <podcast:location osm="R42">Antarctica</podcast:location>
+    </item>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {"episodes": [{"guid": "ep-1"}]}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["episodes"][0]["location"] == {"name": "Antarctica", "osm": "R42"}
+
+
+def test_inject_location_with_only_whitespace_text_is_dropped() -> None:
+    """A <podcast:location> without a usable display name carries nothing; it is skipped."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:location geo="geo:0,0">   </podcast:location>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "location" not in parsed
 
 
 # --- Podcasting 2.0 podcast:season / podcast:episode ----------------------------------------
