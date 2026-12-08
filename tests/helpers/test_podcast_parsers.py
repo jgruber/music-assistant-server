@@ -501,6 +501,94 @@ def test_inject_location_with_only_whitespace_text_is_dropped() -> None:
     assert "location" not in parsed
 
 
+# --- Podcasting 2.0 podcast:license ---------------------------------------------------------
+
+
+def test_channel_license_populates_metadata_identifier_and_url() -> None:
+    """A channel-level <podcast:license> fills metadata.license and metadata.license_url."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "license": {
+                "identifier": "my-podcast-license-v1",
+                "url": "https://example.com/license.txt",
+            },
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.license == "my-podcast-license-v1"
+    assert mass_podcast.metadata.license_url == "https://example.com/license.txt"
+
+
+def test_episode_license_populates_episode_metadata() -> None:
+    """An item-level <podcast:license> fills the episode's own metadata.license fields."""
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Ep 1",
+            "enclosures": [{"url": "https://example.com/e1.mp3"}],
+            "license": {"identifier": "CC-BY-4.0"},
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.metadata.license == "CC-BY-4.0"
+    assert mass_episode.metadata.license_url is None
+
+
+def test_inject_channel_license_reads_identifier_and_optional_url() -> None:
+    """A raw <podcast:license> tag under <channel> is extracted into parsed['license']."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:license url="https://example.com/license.txt">my-podcast-license-v1</podcast:license>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["license"] == {
+        "identifier": "my-podcast-license-v1",
+        "url": "https://example.com/license.txt",
+    }
+
+
+def test_inject_license_without_identifier_is_dropped() -> None:
+    """A license tag with only whitespace text carries no identifier and is skipped."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:license url="https://example.com/l">  </podcast:license>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "license" not in parsed
+
+
+def test_inject_episode_license_attaches_by_guid() -> None:
+    """An item-level <podcast:license> rides onto the matching episode by guid."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <item>
+      <title>Ep 1</title>
+      <guid isPermaLink="false">ep-1</guid>
+      <enclosure url="https://example.com/e1.mp3" length="100" type="audio/mpeg"/>
+      <podcast:license>CC-BY-NC-4.0</podcast:license>
+    </item>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {"episodes": [{"guid": "ep-1"}]}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["episodes"][0]["license"] == {"identifier": "CC-BY-NC-4.0"}
+
+
 # --- Podcasting 2.0 podcast:soundbite -------------------------------------------------------
 
 
