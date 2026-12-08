@@ -2,7 +2,8 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from math import isfinite
 from typing import TYPE_CHECKING, Any
@@ -14,6 +15,7 @@ from aiohttp.client import ClientError, ClientResponseError, ClientTimeout
 from defusedxml.ElementTree import fromstring as parse_xml
 from music_assistant_models.enums import (
     ContentType,
+    EventType,
     ExternalID,
     ImageType,
     LinkType,
@@ -572,6 +574,90 @@ def parse_podcast_episode(
         )
 
     return mass_episode
+
+
+def detect_live_status_transitions(
+    previous_episodes: Iterable[PodcastEpisode],
+    current_episodes: Iterable[PodcastEpisode],
+) -> Iterator[tuple[EventType, PodcastEpisode]]:
+    """
+    Yield lifecycle events for every <podcast:liveItem> that changed between two refreshes.
+
+    Providers that cache parsed feeds call this with the previous and the newly-parsed
+    PodcastEpisode lists; the returned tuples are ``(EventType, episode)`` pairs ready to
+    hand to ``mass.signal_event`` (object_id = episode.uri, data = episode).
+
+    Three transitions fire:
+    * ``PODCAST_LIVE_SCHEDULED`` — a pending liveItem that was not in the previous feed.
+    * ``PODCAST_LIVE_STARTED`` — an item that was pending (or unknown) and is now live.
+    * ``PODCAST_LIVE_ENDED`` — an item that was pending or live and is now ended.
+    An item that has stayed in the same status yields nothing. An item missing a stable
+    identity (both guid and uri empty) is ignored: without it we cannot tell whether it is
+    the same stream across refreshes.
+    """
+    previous_by_id = {_live_identity(ep): ep for ep in previous_episodes if _live_identity(ep)}
+    for episode in current_episodes:
+        if episode.live_status is None:
+            continue
+        identity = _live_identity(episode)
+        if not identity:
+            continue
+        before = previous_by_id.get(identity)
+        before_status = before.live_status if before is not None else None
+        if episode.live_status is before_status:
+            continue
+        if episode.live_status is PodcastLiveStatus.LIVE and before_status is not (
+            PodcastLiveStatus.LIVE
+        ):
+            yield EventType.PODCAST_LIVE_STARTED, episode
+            continue
+        if episode.live_status is PodcastLiveStatus.ENDED and before_status is not (
+            PodcastLiveStatus.ENDED
+        ):
+            yield EventType.PODCAST_LIVE_ENDED, episode
+            continue
+        if episode.live_status is PodcastLiveStatus.PENDING and before is None:
+            yield EventType.PODCAST_LIVE_SCHEDULED, episode
+
+
+def next_live_refresh(
+    episodes: Iterable[PodcastEpisode], *, now: datetime, lead: timedelta = timedelta(minutes=2)
+) -> datetime | None:
+    """
+    Return the nearest moment this feed is worth polling again for a live-status change.
+
+    An adaptive refresh scheduler can call this after each feed parse to decide when to
+    wake up next. Returns None when there is no reason to poll on a live-specific schedule
+    (the usual feed poll interval still applies). The lead gives the scheduler a small
+    head-start so the poll resolves before the start_time passes.
+
+    The chosen time is the earliest of:
+    * ``start_time - lead`` for every pending episode whose start is still in the future;
+    * ``start_time`` for every pending episode whose start has already passed (publishers
+      sometimes forget to flip the status on the hour, so a quick re-poll catches that);
+    * ``end_time`` for every live episode that advertised an end.
+    """
+    candidates: list[datetime] = []
+    for episode in episodes:
+        if episode.live_status is PodcastLiveStatus.PENDING and (start := episode.live_start_time):
+            candidates.append(max(start - lead, now) if start > now else start)
+        elif episode.live_status is PodcastLiveStatus.LIVE and (end := episode.live_end_time):
+            if end > now:
+                candidates.append(end)
+    return min(candidates) if candidates else None
+
+
+def _live_identity(episode: PodcastEpisode) -> str:
+    """
+    Return the stable identifier for a liveItem across refreshes.
+
+    The uri is preferred because a provider that hands back ItemMapping references needs
+    the same key the UI uses; item_id is the fallback for episodes before the uri has
+    been populated. Returns an empty string when neither is set.
+    """
+    if episode.uri:
+        return episode.uri
+    return episode.item_id or ""
 
 
 def parse_podcast_persons(persons: Any) -> list[str]:

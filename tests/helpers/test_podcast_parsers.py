@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, cast
 
 import podcastparser
 import pytest
 from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
-from music_assistant_models.enums import ExternalID, LinkType, PodcastLiveStatus
+from music_assistant_models.enums import EventType, ExternalID, LinkType, PodcastLiveStatus
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import (
     MediaItemLink,
@@ -24,6 +24,7 @@ from music_assistant_models.media_items import (
 from music_assistant.helpers.podcast_parsers import (
     _MAX_TRANSCRIPT_BYTES,
     _inject_podcast_namespace_tags,
+    detect_live_status_transitions,
     enrich_episode_chapters,
     find_episode_stream_url,
     find_episode_transcripts,
@@ -32,6 +33,7 @@ from music_assistant.helpers.podcast_parsers import (
     get_episode_transcript,
     get_podcastparser_dict,
     get_stream_url_from_episode,
+    next_live_refresh,
     parse_chapters_from_json,
     parse_podcast,
     parse_podcast_episode,
@@ -507,6 +509,124 @@ def test_inject_location_with_only_whitespace_text_is_dropped() -> None:
     parsed: dict[str, Any] = {}
     _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
     assert "location" not in parsed
+
+
+# --- Podcasting 2.0 liveItem scheduler helpers ----------------------------------------------
+
+
+def _live_episode(
+    *,
+    item_id: str,
+    status: PodcastLiveStatus,
+    start: datetime,
+    end: datetime | None = None,
+) -> Any:
+    """Build a minimal PodcastEpisode carrying just the live_* fields the helpers read."""
+    return parse_podcast_episode(
+        episode={
+            "title": item_id,
+            "enclosures": [{"url": f"https://example.com/{item_id}.mp3"}],
+            "live_status": status.value,
+            "live_start_time": start,
+            **({"live_end_time": end} if end is not None else {}),
+        },
+        prov_podcast_id="podcast-1",
+        position=0,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+        mass_item_id=item_id,
+    )
+
+
+def test_detect_live_status_transitions_fires_live_started_when_pending_flips_to_live() -> None:
+    """A pending episode that becomes live yields PODCAST_LIVE_STARTED once."""
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    before = _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=start)
+    after = _live_episode(item_id="ep1", status=PodcastLiveStatus.LIVE, start=start)
+    events = list(detect_live_status_transitions([before], [after]))
+    assert events == [(EventType.PODCAST_LIVE_STARTED, after)]
+
+
+def test_detect_live_status_transitions_fires_live_ended_when_live_flips_to_ended() -> None:
+    """A live episode that ends yields PODCAST_LIVE_ENDED."""
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    before = _live_episode(item_id="ep1", status=PodcastLiveStatus.LIVE, start=start)
+    after = _live_episode(item_id="ep1", status=PodcastLiveStatus.ENDED, start=start)
+    events = list(detect_live_status_transitions([before], [after]))
+    assert events == [(EventType.PODCAST_LIVE_ENDED, after)]
+
+
+def test_detect_live_status_transitions_fires_scheduled_for_newly_announced_pending() -> None:
+    """A pending liveItem that was not in the previous feed yields PODCAST_LIVE_SCHEDULED."""
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    after = _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=start)
+    events = list(detect_live_status_transitions([], [after]))
+    assert events == [(EventType.PODCAST_LIVE_SCHEDULED, after)]
+
+
+def test_detect_live_status_transitions_is_silent_when_status_unchanged() -> None:
+    """An item whose status matches the previous refresh fires nothing."""
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    before = _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=start)
+    after = _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=start)
+    assert list(detect_live_status_transitions([before], [after])) == []
+
+
+def test_detect_live_status_transitions_matches_by_uri_across_refreshes() -> None:
+    """Identity is the uri, so a swapped Python object pair with the same uri still matches."""
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    before = _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=start)
+    after = _live_episode(item_id="ep1", status=PodcastLiveStatus.LIVE, start=start)
+    # (same uri because mass_item_id and context are identical)
+    assert before.uri == after.uri
+    assert list(detect_live_status_transitions([before], [after])) == [
+        (EventType.PODCAST_LIVE_STARTED, after)
+    ]
+
+
+def test_next_live_refresh_picks_earliest_pending_start_minus_lead() -> None:
+    """The scheduler should wake just before the next pending stream starts."""
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    earliest = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    later = datetime(2026, 12, 26, 18, 0, tzinfo=UTC)
+    episodes = [
+        _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=later),
+        _live_episode(item_id="ep2", status=PodcastLiveStatus.PENDING, start=earliest),
+    ]
+    assert next_live_refresh(episodes, now=now) == earliest - timedelta(minutes=2)
+
+
+def test_next_live_refresh_falls_back_to_start_when_already_past() -> None:
+    """An announced start in the past still deserves a quick re-poll to catch stuck feeds."""
+    now = datetime(2026, 12, 25, 18, 5, tzinfo=UTC)
+    stuck = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    episodes = [_live_episode(item_id="ep", status=PodcastLiveStatus.PENDING, start=stuck)]
+    assert next_live_refresh(episodes, now=now) == stuck
+
+
+def test_next_live_refresh_picks_live_end_time_when_available() -> None:
+    """An in-progress stream with an advertised end also pins a refresh at that moment."""
+    now = datetime(2026, 12, 25, 18, 30, tzinfo=UTC)
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 25, 20, 0, tzinfo=UTC)
+    episodes = [_live_episode(item_id="ep", status=PodcastLiveStatus.LIVE, start=start, end=end)]
+    assert next_live_refresh(episodes, now=now) == end
+
+
+def test_next_live_refresh_returns_none_when_nothing_live_or_pending() -> None:
+    """An episode in ENDED state or a recorded episode produces no scheduled wakeup."""
+    now = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    start = datetime(2026, 12, 25, 17, 0, tzinfo=UTC)
+    ended = _live_episode(item_id="ep", status=PodcastLiveStatus.ENDED, start=start)
+    recorded = parse_podcast_episode(
+        episode={"title": "Regular", "enclosures": [{"url": "https://example.com/r.mp3"}]},
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert recorded is not None
+    assert next_live_refresh([ended, recorded], now=now) is None
 
 
 # --- Podcasting 2.0 <podcast:liveItem> ------------------------------------------------------
