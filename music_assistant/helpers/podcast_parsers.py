@@ -24,6 +24,7 @@ from music_assistant_models.media_items import (
     Podcast,
     PodcastEpisode,
     PodcastLocation,
+    PodcastSoundbite,
     ProviderMapping,
     UniqueList,
 )
@@ -80,6 +81,7 @@ _CHAPTERS_TAGS = frozenset(f"{{{namespace}}}chapters" for namespace in _PODCAST_
 _FUNDING_TAGS = frozenset(f"{{{namespace}}}funding" for namespace in _PODCAST_NAMESPACES)
 _GUID_TAGS = frozenset(f"{{{namespace}}}guid" for namespace in _PODCAST_NAMESPACES)
 _LOCATION_TAGS = frozenset(f"{{{namespace}}}location" for namespace in _PODCAST_NAMESPACES)
+_SOUNDBITE_TAGS = frozenset(f"{{{namespace}}}soundbite" for namespace in _PODCAST_NAMESPACES)
 
 # defaults for the parsed-feed cache shared by the podcast providers
 CACHE_CATEGORY_PODCAST_FEED = 0
@@ -511,6 +513,13 @@ def parse_podcast_episode(
     if episode_location := episode.get("location"):
         mass_episode.metadata.location = PodcastLocation(**episode_location)
 
+    # Podcasting 2.0 podcast:soundbite highlight clips, kept in start-time order
+    if episode_soundbites := episode.get("soundbites"):
+        mass_episode.metadata.soundbites = sorted(
+            (PodcastSoundbite(**entry) for entry in episode_soundbites),
+            key=lambda s: s.start_time,
+        )
+
     # inline chapters (Podlove Simple Chapters, parsed by podcastparser)
     if chapters := episode.get("chapters"):
         _chapters: list[MediaItemChapter] = []
@@ -833,39 +842,19 @@ def _extract_episode_namespace_tags(
     transcripts_by_guid: dict[str, list[dict[str, str]]] = {}
     chapters_by_guid: dict[str, str] = {}
     location_by_guid: dict[str, dict[str, str]] = {}
+    soundbites_by_guid: dict[str, list[dict[str, Any]]] = {}
     for item in channel.iter("item"):
-        transcripts: list[dict[str, str]] = []
-        chapters_url: str | None = None
-        item_location: dict[str, str] | None = None
-        for child in item:
-            if child.tag in _LOCATION_TAGS:
-                if location := _location_from_element(child):
-                    item_location = location
-                continue
-            url = child.get("url")
-            if not url:
-                continue
-            if child.tag in _CHAPTERS_TAGS:
-                chapters_url = urljoin(feed_url, url)
-                continue
-            if child.tag not in _TRANSCRIPT_TAGS:
-                continue
-            entry: dict[str, str] = {"url": url}
-            if mime_type := child.get("type"):
-                entry["type"] = mime_type
-            if language := child.get("language"):
-                entry["language"] = language
-            transcripts.append(entry)
-        if not (transcripts or chapters_url or item_location) or not (
-            guid := _podcastparser_guid(feed_url, item)
-        ):
+        tags = _extract_item_namespace_tags(feed_url, item)
+        if not any(tags.values()) or not (guid := _podcastparser_guid(feed_url, item)):
             continue
-        if transcripts:
-            transcripts_by_guid[guid] = transcripts
-        if chapters_url:
-            chapters_by_guid[guid] = chapters_url
-        if item_location:
-            location_by_guid[guid] = item_location
+        if tags["transcripts"]:
+            transcripts_by_guid[guid] = tags["transcripts"]
+        if tags["chapters_url"]:
+            chapters_by_guid[guid] = tags["chapters_url"]
+        if tags["location"]:
+            location_by_guid[guid] = tags["location"]
+        if tags["soundbites"]:
+            soundbites_by_guid[guid] = tags["soundbites"]
 
     for episode in parsed.get("episodes", []):
         guid = episode.get("guid", "")
@@ -875,6 +864,72 @@ def _extract_episode_namespace_tags(
             episode["chapters_json_url"] = chapters_url
         if episode_location := location_by_guid.get(guid):
             episode["location"] = episode_location
+        if episode_soundbites := soundbites_by_guid.get(guid):
+            episode["soundbites"] = episode_soundbites
+
+
+def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]:
+    """
+    Pull every podcast-namespace tag we care about out of a single <item>.
+
+    Returns a dict with keys 'transcripts', 'chapters_url', 'location', 'soundbites'; each is
+    None/empty when the item did not declare that tag. The caller decides what to do with the
+    bundle and whether to pair it with the podcastparser guid.
+    """
+    transcripts: list[dict[str, str]] = []
+    chapters_url: str | None = None
+    location: dict[str, str] | None = None
+    soundbites: list[dict[str, Any]] = []
+    for child in item:
+        if child.tag in _LOCATION_TAGS:
+            if loc := _location_from_element(child):
+                location = loc
+            continue
+        if child.tag in _SOUNDBITE_TAGS:
+            if soundbite := _soundbite_from_element(child):
+                soundbites.append(soundbite)
+            continue
+        url = child.get("url")
+        if not url:
+            continue
+        if child.tag in _CHAPTERS_TAGS:
+            chapters_url = urljoin(feed_url, url)
+            continue
+        if child.tag not in _TRANSCRIPT_TAGS:
+            continue
+        entry: dict[str, str] = {"url": url}
+        if mime_type := child.get("type"):
+            entry["type"] = mime_type
+        if language := child.get("language"):
+            entry["language"] = language
+        transcripts.append(entry)
+    return {
+        "transcripts": transcripts,
+        "chapters_url": chapters_url,
+        "location": location,
+        "soundbites": soundbites,
+    }
+
+
+def _soundbite_from_element(element: Element) -> dict[str, Any] | None:
+    """
+    Return the <podcast:soundbite> payload as a dict, or None.
+
+    The spec requires both startTime and duration as seconds; a tag missing or malforming
+    either is skipped (it cannot address a usable slice of audio). The inner text is an
+    optional display title.
+    """
+    try:
+        start_time = float(element.get("startTime") or "")
+        duration = float(element.get("duration") or "")
+    except ValueError:
+        return None
+    if duration <= 0 or start_time < 0:
+        return None
+    payload: dict[str, Any] = {"start_time": start_time, "duration": duration}
+    if title := (element.text or "").strip():
+        payload["title"] = title
+    return payload
 
 
 def _podcastparser_guid(feed_url: str, item: Element) -> str | None:
