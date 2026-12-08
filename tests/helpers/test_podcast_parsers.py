@@ -250,6 +250,192 @@ def test_podcast_website_is_a_link_not_its_uri() -> None:
     }
 
 
+# --- Podcasting 2.0 podcast:funding ---------------------------------------------------------
+
+
+def _parse_funding_from_feed(feed_bytes: bytes) -> list[dict[str, str]]:
+    """Run _inject_podcast_namespace_tags on a raw feed and return the funding list it added."""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed_bytes, parsed)
+    return cast("list[dict[str, str]]", parsed.get("funding", []))
+
+
+def test_funding_single_entry_populates_a_funding_link() -> None:
+    """A single <podcast:funding> yields one FUNDING link with its url and inner-text label."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "funding": [{"url": "https://example.com/donate", "label": "Support us"}],
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.links == {
+        MediaItemLink(type=LinkType.FUNDING, url="https://example.com/donate", name="Support us"),
+    }
+
+
+def test_funding_multiple_entries_all_become_links() -> None:
+    """Every <podcast:funding> survives into metadata.links alongside the website link."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "link": "https://example.com/show",
+            "funding": [
+                {"url": "https://example.com/patreon", "label": "Patreon"},
+                {"url": "https://example.com/merch", "label": "Merch"},
+            ],
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.links == {
+        MediaItemLink(type=LinkType.WEBSITE, url="https://example.com/show"),
+        MediaItemLink(type=LinkType.FUNDING, url="https://example.com/patreon", name="Patreon"),
+        MediaItemLink(type=LinkType.FUNDING, url="https://example.com/merch", name="Merch"),
+    }
+
+
+def test_funding_without_label_still_creates_a_link() -> None:
+    """A funding tag whose inner text is empty still yields a link; only url is required."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "funding": [{"url": "https://example.com/donate"}],
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    link = next(iter(mass_podcast.metadata.links or ()))
+    assert link.type is LinkType.FUNDING
+    assert link.url == "https://example.com/donate"
+    assert link.name is None
+
+
+def test_funding_absent_leaves_links_without_funding() -> None:
+    """A feed with no funding entries produces no FUNDING link."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={"title": "My Show", "link": "https://example.com/show"},
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.links == {
+        MediaItemLink(type=LinkType.WEBSITE, url="https://example.com/show")
+    }
+
+
+def test_inject_funding_tag_extracts_url_and_inner_text() -> None:
+    """A raw <podcast:funding> tag under <channel> is extracted into parsed['funding']."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:funding url="https://example.com/donate">Support us on Patreon</podcast:funding>
+  </channel>
+</rss>"""
+    funding = _parse_funding_from_feed(feed)
+    assert funding == [{"url": "https://example.com/donate", "label": "Support us on Patreon"}]
+
+
+def test_inject_funding_tag_resolves_relative_urls() -> None:
+    """A relative funding url is resolved against the feed url before being stored."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:funding url="/donate">Donate</podcast:funding>
+  </channel>
+</rss>"""
+    assert _parse_funding_from_feed(feed) == [
+        {"url": "https://example.com/donate", "label": "Donate"}
+    ]
+
+
+def test_inject_funding_tag_skips_entries_without_url() -> None:
+    """A funding tag missing the url attribute is dropped: there is nothing to link to."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:funding>No url here</podcast:funding>
+    <podcast:funding url="  ">Only whitespace</podcast:funding>
+    <podcast:funding url="https://example.com/real">Real one</podcast:funding>
+  </channel>
+</rss>"""
+    assert _parse_funding_from_feed(feed) == [
+        {"url": "https://example.com/real", "label": "Real one"}
+    ]
+
+
+def test_inject_funding_tag_no_funding_leaves_key_unset() -> None:
+    """A feed without any funding tag does not add a 'funding' key to the parsed dict."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel><title>My Show</title></channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "funding" not in parsed
+
+
+def test_inject_funding_tag_whitespace_only_label_drops_the_label() -> None:
+    """A funding tag whose inner text is only whitespace produces an entry without a label."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:funding url="https://example.com/donate">   </podcast:funding>
+  </channel>
+</rss>"""
+    assert _parse_funding_from_feed(feed) == [{"url": "https://example.com/donate"}]
+
+
+def test_inject_funding_tag_recognises_legacy_namespaces() -> None:
+    """A feed declaring the older github-style podcast namespace is still parsed."""
+    feed = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<rss xmlns:podcast="https://github.com/Podcastindex-org/podcast-namespace/blob/'
+        b'main/docs/1.0.md">\n'
+        b"<channel>\n"
+        b"    <title>My Show</title>\n"
+        b'    <podcast:funding url="https://example.com/donate">Donate</podcast:funding>\n'
+        b"</channel>\n"
+        b"</rss>\n"
+    )
+    assert _parse_funding_from_feed(feed) == [
+        {"url": "https://example.com/donate", "label": "Donate"}
+    ]
+
+
+def test_funding_duplicate_urls_collapse_to_one_link() -> None:
+    """
+    Two funding entries with the same url reduce to one link in the links set.
+
+    Identity is url alone, so two <podcast:funding> tags that point at the same destination
+    deduplicate; the label of the first one wins. This mirrors how MediaItemLink is stored
+    everywhere else in the metadata and avoids growing stale duplicates in a set.
+    """
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "funding": [
+                {"url": "https://example.com/donate", "label": "Donate"},
+                {"url": "https://example.com/donate", "label": "Donate here"},
+            ],
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.links == {
+        MediaItemLink(type=LinkType.FUNDING, url="https://example.com/donate", name="Donate")
+    }
+
+
 # --- parent podcast reference ----------------------------------------------------------------
 
 
