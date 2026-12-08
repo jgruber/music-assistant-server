@@ -11,7 +11,7 @@ import pytest
 from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
 from music_assistant_models.enums import ExternalID, LinkType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
-from music_assistant_models.media_items import MediaItemLink, PodcastLocation
+from music_assistant_models.media_items import MediaItemLink, PodcastLocation, PodcastSoundbite
 
 from music_assistant.helpers.podcast_parsers import (
     _MAX_TRANSCRIPT_BYTES,
@@ -499,6 +499,97 @@ def test_inject_location_with_only_whitespace_text_is_dropped() -> None:
     parsed: dict[str, Any] = {}
     _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
     assert "location" not in parsed
+
+
+# --- Podcasting 2.0 podcast:soundbite -------------------------------------------------------
+
+
+def test_episode_soundbites_populate_metadata_sorted_by_start() -> None:
+    """Soundbites parsed off an episode land on metadata.soundbites, ordered by start time."""
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Ep 1",
+            "enclosures": [{"url": "https://example.com/e1.mp3"}],
+            "soundbites": [
+                {"start_time": 120.0, "duration": 30.0, "title": "Later clip"},
+                {"start_time": 15.5, "duration": 45.0},
+            ],
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.metadata.soundbites == [
+        PodcastSoundbite(start_time=15.5, duration=45.0),
+        PodcastSoundbite(start_time=120.0, duration=30.0, title="Later clip"),
+    ]
+
+
+def test_inject_soundbites_attach_by_guid() -> None:
+    """Multiple raw <podcast:soundbite> tags under an item attach to the matching episode."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <item>
+      <title>Ep 1</title>
+      <guid isPermaLink="false">ep-1</guid>
+      <enclosure url="https://example.com/e1.mp3" length="100" type="audio/mpeg"/>
+      <podcast:soundbite startTime="73.0" duration="60.0">Why we exist</podcast:soundbite>
+      <podcast:soundbite startTime="200" duration="15"/>
+    </item>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {"episodes": [{"guid": "ep-1"}]}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["episodes"][0]["soundbites"] == [
+        {"start_time": 73.0, "duration": 60.0, "title": "Why we exist"},
+        {"start_time": 200.0, "duration": 15.0},
+    ]
+
+
+def test_inject_soundbite_skips_malformed_values() -> None:
+    """A soundbite with missing/non-numeric/non-positive attributes is dropped as unusable."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <item>
+      <title>Ep 1</title>
+      <guid isPermaLink="false">ep-1</guid>
+      <enclosure url="https://example.com/e1.mp3" length="100" type="audio/mpeg"/>
+      <podcast:soundbite startTime="abc" duration="10">bad start</podcast:soundbite>
+      <podcast:soundbite duration="10">missing start</podcast:soundbite>
+      <podcast:soundbite startTime="10" duration="0">zero duration</podcast:soundbite>
+      <podcast:soundbite startTime="-1" duration="10">negative start</podcast:soundbite>
+      <podcast:soundbite startTime="10" duration="30">ok</podcast:soundbite>
+    </item>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {"episodes": [{"guid": "ep-1"}]}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["episodes"][0]["soundbites"] == [
+        {"start_time": 10.0, "duration": 30.0, "title": "ok"},
+    ]
+
+
+def test_inject_soundbite_without_title_still_captured() -> None:
+    """A soundbite with no inner text yields a payload without the optional title."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <item>
+      <title>Ep 1</title>
+      <guid isPermaLink="false">ep-1</guid>
+      <enclosure url="https://example.com/e1.mp3" length="100" type="audio/mpeg"/>
+      <podcast:soundbite startTime="5.5" duration="12.5"/>
+    </item>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {"episodes": [{"guid": "ep-1"}]}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["episodes"][0]["soundbites"] == [{"start_time": 5.5, "duration": 12.5}]
 
 
 # --- Podcasting 2.0 podcast:season / podcast:episode ----------------------------------------
