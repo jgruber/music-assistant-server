@@ -12,7 +12,14 @@ from xml.etree.ElementTree import ParseError as XMLParseError
 import podcastparser
 from aiohttp.client import ClientError, ClientResponseError, ClientTimeout
 from defusedxml.ElementTree import fromstring as parse_xml
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, LinkType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    LinkType,
+    MediaType,
+    PodcastLiveStatus,
+)
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import (
     AudioFormat,
@@ -93,6 +100,8 @@ _VALUE_TAGS = frozenset(f"{{{namespace}}}value" for namespace in _PODCAST_NAMESP
 _VALUE_RECIPIENT_TAGS = frozenset(
     f"{{{namespace}}}valueRecipient" for namespace in _PODCAST_NAMESPACES
 )
+_LIVE_ITEM_TAGS = frozenset(f"{{{namespace}}}liveItem" for namespace in _PODCAST_NAMESPACES)
+_CONTENT_LINK_TAGS = frozenset(f"{{{namespace}}}contentLink" for namespace in _PODCAST_NAMESPACES)
 
 # defaults for the parsed-feed cache shared by the podcast providers
 CACHE_CATEGORY_PODCAST_FEED = 0
@@ -529,25 +538,7 @@ def parse_podcast_episode(
     if performers := parse_podcast_persons(episode.get("persons")):
         mass_episode.metadata.performers = set(performers)
 
-    # Podcasting 2.0 podcast:location for this episode (not the show as a whole)
-    if episode_location := episode.get("location"):
-        mass_episode.metadata.location = PodcastLocation(**episode_location)
-
-    # Podcasting 2.0 podcast:soundbite highlight clips, kept in start-time order
-    if episode_soundbites := episode.get("soundbites"):
-        mass_episode.metadata.soundbites = sorted(
-            (PodcastSoundbite(**entry) for entry in episode_soundbites),
-            key=lambda s: s.start_time,
-        )
-
-    # Podcasting 2.0 podcast:license, item-level overrides the show-level default
-    if episode_license := episode.get("license"):
-        mass_episode.metadata.license = episode_license["identifier"]
-        mass_episode.metadata.license_url = episode_license.get("url")
-
-    # Podcasting 2.0 podcast:value, item-level overrides the show-level default
-    if episode_value := episode.get("value"):
-        mass_episode.metadata.value = _hydrate_value(episode_value)
+    _apply_episode_podcasting_2_0_tags(episode, mass_episode)
 
     # inline chapters (Podlove Simple Chapters, parsed by podcastparser)
     if chapters := episode.get("chapters"):
@@ -801,8 +792,8 @@ def _inject_podcast_namespace_tags(feed_url: str, feed_data: bytes, parsed: dict
     Add podcast-namespace tags from the raw feed to the parsed feed.
 
     Picks up Podcasting 2.0 tags that podcastparser does not read on the current namespace
-    address: channel-level show identity and funding links, plus per-episode transcripts and
-    chapters URLs.
+    address: channel-level show identity and funding links, per-episode transcripts and
+    chapters URLs, and <podcast:liveItem> blocks which podcastparser skips entirely.
     """
     try:
         root = parse_xml(feed_data)
@@ -815,6 +806,7 @@ def _inject_podcast_namespace_tags(feed_url: str, feed_data: bytes, parsed: dict
 
     _extract_channel_namespace_tags(feed_url, channel, parsed)
     _extract_episode_namespace_tags(feed_url, channel, parsed)
+    _extract_live_items(feed_url, channel, parsed)
 
 
 def _extract_channel_namespace_tags(
@@ -903,6 +895,158 @@ def _podroll_from_element(element: Element) -> list[dict[str, str]]:
         if remote := _remote_feed_from_element(child):
             feeds.append(remote)
     return feeds
+
+
+def _apply_episode_podcasting_2_0_tags(
+    episode: dict[str, Any], mass_episode: PodcastEpisode
+) -> None:
+    """
+    Hydrate the Podcasting 2.0 tags we parsed off the raw feed onto mass_episode.
+
+    Keeps parse_podcast_episode within its complexity budget as new P2.0 tags are added.
+    Each tag is item-level; an item-level license or value overrides the show-level default
+    for this episode.
+    """
+    if episode_location := episode.get("location"):
+        mass_episode.metadata.location = PodcastLocation(**episode_location)
+    if episode_soundbites := episode.get("soundbites"):
+        mass_episode.metadata.soundbites = sorted(
+            (PodcastSoundbite(**entry) for entry in episode_soundbites),
+            key=lambda s: s.start_time,
+        )
+    if episode_license := episode.get("license"):
+        mass_episode.metadata.license = episode_license["identifier"]
+        mass_episode.metadata.license_url = episode_license.get("url")
+    if episode_value := episode.get("value"):
+        mass_episode.metadata.value = _hydrate_value(episode_value)
+    if live_status := episode.get("live_status"):
+        mass_episode.live_status = PodcastLiveStatus(live_status)
+    if live_start_time := episode.get("live_start_time"):
+        mass_episode.live_start_time = live_start_time
+    if live_end_time := episode.get("live_end_time"):
+        mass_episode.live_end_time = live_end_time
+    # <podcast:contentLink> alternate streams land on metadata.links so clients can offer a
+    # "watch on YouTube" button during the stream
+    if content_links := episode.get("content_links"):
+        live_links = {
+            MediaItemLink(type=LinkType.LIVE_STREAM, url=entry["url"], name=entry.get("label"))
+            for entry in content_links
+        }
+        if existing := mass_episode.metadata.links:
+            mass_episode.metadata.links = existing | live_links
+        else:
+            mass_episode.metadata.links = live_links
+
+
+def _extract_live_items(feed_url: str, channel: Element, parsed: dict[str, Any]) -> None:
+    """
+    Parse channel-level <podcast:liveItem> blocks and prepend them to parsed['episodes'].
+
+    liveItem mirrors a regular <item> but is namespaced so podcastparser skips it. We give
+    the same shape podcastparser produces (title / guid / enclosures / description / cover
+    image / published) plus live_* fields and any <podcast:contentLink> alternate streams.
+    liveItems are prepended because publishers typically want listeners to see upcoming and
+    in-progress shows above historical episodes.
+    """
+    live_episodes: list[dict[str, Any]] = []
+    for element in channel:
+        if element.tag not in _LIVE_ITEM_TAGS:
+            continue
+        if live_episode := _live_item_to_episode(feed_url, element):
+            live_episodes.append(live_episode)
+    if live_episodes:
+        existing = parsed.get("episodes") or []
+        parsed["episodes"] = [*live_episodes, *existing]
+
+
+def _live_item_to_episode(feed_url: str, element: Element) -> dict[str, Any] | None:
+    """
+    Convert one <podcast:liveItem> to an episode-shaped dict, or None if unusable.
+
+    The spec requires status plus start. A liveItem without either carries no information
+    the UI can act on, so it is dropped. The inner enclosures mirror RSS <enclosure> so
+    the same stream-url picker that handles recorded episodes can play a live stream.
+    """
+    status = (element.get("status") or "").strip().lower()
+    start_raw = (element.get("start") or "").strip()
+    if not status or not start_raw:
+        return None
+    start_dt = _parse_iso_datetime(start_raw)
+    if start_dt is None:
+        return None
+    end_dt = _parse_iso_datetime((element.get("end") or "").strip())
+
+    episode: dict[str, Any] = {
+        "live_status": status,
+        "live_start_time": start_dt,
+        "enclosures": [],
+    }
+    if end_dt is not None:
+        episode["live_end_time"] = end_dt
+    # inner elements reuse the same bare-tag names as a regular RSS <item>
+    content_links: list[dict[str, str]] = []
+    for child in element:
+        tag = child.tag
+        if tag == "title":
+            if title := (child.text or "").strip():
+                episode["title"] = title
+        elif tag == "description":
+            if description := (child.text or "").strip():
+                episode["description"] = description
+        elif tag == "guid":
+            if guid := (child.text or "").strip():
+                episode["guid"] = (
+                    urljoin(feed_url, guid)
+                    if child.get("isPermaLink", "true").lower() == "true"
+                    else guid
+                )
+        elif tag == "link":
+            if link := (child.text or "").strip():
+                episode["link"] = urljoin(feed_url, link)
+        elif tag == "enclosure":
+            if url := (child.get("url") or "").strip():
+                enclosure: dict[str, Any] = {"url": urljoin(feed_url, url)}
+                if mime_type := (child.get("type") or "").strip():
+                    enclosure["mime_type"] = mime_type
+                episode["enclosures"].append(enclosure)
+        elif tag in _CONTENT_LINK_TAGS:
+            if content_link := _content_link_from_element(child):
+                content_links.append(content_link)
+    # a liveItem must point at playable media; without any enclosure or contentLink it
+    # cannot stream, so drop it
+    if not episode["enclosures"] and not content_links:
+        return None
+    if content_links:
+        episode["content_links"] = content_links
+    return episode
+
+
+def _content_link_from_element(element: Element) -> dict[str, str] | None:
+    """Return the <podcast:contentLink> payload (url plus optional label), or None."""
+    url = (element.get("href") or "").strip()
+    if not url:
+        return None
+    payload: dict[str, str] = {"url": url}
+    if label := (element.text or "").strip():
+        payload["label"] = label
+    return payload
+
+
+def _parse_iso_datetime(value: str) -> datetime | None:
+    """
+    Parse an ISO-8601 datetime string the way the podcast:liveItem spec publishes it.
+
+    Accepts a trailing Z (UTC shorthand) by substituting +00:00; otherwise defers to the
+    stdlib. Returns None on anything unparsable so one bad timestamp does not drop the rest
+    of the feed.
+    """
+    if not value:
+        return None
+    normalized = value.replace("Z", "+00:00") if value.endswith("Z") else value
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
 
 
 def _hydrate_value(payload: dict[str, Any]) -> PodcastValueInfo:

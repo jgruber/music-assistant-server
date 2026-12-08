@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import threading
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, cast
 
 import podcastparser
 import pytest
 from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
-from music_assistant_models.enums import ExternalID, LinkType
+from music_assistant_models.enums import ExternalID, LinkType, PodcastLiveStatus
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import (
     MediaItemLink,
@@ -506,6 +507,176 @@ def test_inject_location_with_only_whitespace_text_is_dropped() -> None:
     parsed: dict[str, Any] = {}
     _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
     assert "location" not in parsed
+
+
+# --- Podcasting 2.0 <podcast:liveItem> ------------------------------------------------------
+
+
+def test_episode_live_fields_hydrate_from_parsed_dict() -> None:
+    """Live-episode fields on the parsed dict set live_status and the start/end timestamps."""
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 25, 20, 0, tzinfo=UTC)
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Holiday Live",
+            "enclosures": [{"url": "https://example.com/live.mp3"}],
+            "live_status": "live",
+            "live_start_time": start,
+            "live_end_time": end,
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.live_status is PodcastLiveStatus.LIVE
+    assert mass_episode.live_start_time == start
+    assert mass_episode.live_end_time == end
+
+
+def test_episode_content_link_populates_live_stream_link() -> None:
+    """A parsed content_links list becomes LIVE_STREAM MediaItemLink entries on the episode."""
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Holiday Live",
+            "enclosures": [{"url": "https://example.com/live.mp3"}],
+            "content_links": [{"url": "https://youtube.com/watch?v=abc", "label": "YouTube"}],
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert MediaItemLink(
+        type=LinkType.LIVE_STREAM, url="https://youtube.com/watch?v=abc", name="YouTube"
+    ) in (mass_episode.metadata.links or set())
+
+
+def test_inject_live_item_adds_episode_shaped_entry() -> None:
+    """A <podcast:liveItem> is parsed into an episode-shaped dict prepended to episodes."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:liveItem status="pending"
+        start="2026-12-25T18:00:00+00:00"
+        end="2026-12-25T20:00:00+00:00">
+      <title>Holiday Live</title>
+      <description>Our annual live stream</description>
+      <guid isPermaLink="false">live-holiday</guid>
+      <enclosure url="https://example.com/live.mp3" type="audio/mpeg" length="0"/>
+      <podcast:contentLink href="https://youtube.com/watch?v=abc">YouTube</podcast:contentLink>
+    </podcast:liveItem>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {"episodes": [{"guid": "existing-episode"}]}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    # liveItem is prepended
+    live = parsed["episodes"][0]
+    assert live["title"] == "Holiday Live"
+    assert live["description"] == "Our annual live stream"
+    assert live["guid"] == "live-holiday"
+    assert live["live_status"] == "pending"
+    assert live["live_start_time"].isoformat() == "2026-12-25T18:00:00+00:00"
+    assert live["live_end_time"].isoformat() == "2026-12-25T20:00:00+00:00"
+    assert live["enclosures"] == [
+        {"url": "https://example.com/live.mp3", "mime_type": "audio/mpeg"}
+    ]
+    assert live["content_links"] == [{"url": "https://youtube.com/watch?v=abc", "label": "YouTube"}]
+    # original episode preserved after live one
+    assert parsed["episodes"][1] == {"guid": "existing-episode"}
+
+
+def test_inject_live_item_without_enclosure_but_with_content_link_is_kept() -> None:
+    """A liveItem with no audio enclosure but a contentLink alternate stream still parses."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:liveItem status="live" start="2026-12-25T18:00:00Z">
+      <title>Video-only live</title>
+      <podcast:contentLink href="https://twitch.tv/x">Twitch</podcast:contentLink>
+    </podcast:liveItem>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert len(parsed["episodes"]) == 1
+    assert parsed["episodes"][0]["content_links"] == [
+        {"url": "https://twitch.tv/x", "label": "Twitch"}
+    ]
+
+
+def test_inject_live_item_without_enclosure_or_content_link_is_dropped() -> None:
+    """A liveItem that points at nothing playable cannot stream; it is dropped."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:liveItem status="pending" start="2026-12-25T18:00:00Z">
+      <title>Nothing to play</title>
+    </podcast:liveItem>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed.get("episodes", []) == []
+
+
+def test_inject_live_item_without_status_or_start_is_dropped() -> None:
+    """Missing status or start leaves the UI nothing to act on; drop the entry."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:liveItem status="pending">
+      <enclosure url="https://example.com/a.mp3"/>
+    </podcast:liveItem>
+    <podcast:liveItem start="2026-12-25T18:00:00Z">
+      <enclosure url="https://example.com/b.mp3"/>
+    </podcast:liveItem>
+    <podcast:liveItem status="pending" start="not-a-date">
+      <enclosure url="https://example.com/c.mp3"/>
+    </podcast:liveItem>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed.get("episodes", []) == []
+
+
+def test_inject_live_item_resolves_relative_guid_as_perma_link() -> None:
+    """A guid with isPermaLink=true is joined against the feed URL like RSS mandates."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:liveItem status="pending" start="2026-12-25T18:00:00Z">
+      <title>With perma guid</title>
+      <guid>/live/123</guid>
+      <enclosure url="https://example.com/live.mp3"/>
+    </podcast:liveItem>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["episodes"][0]["guid"] == "https://example.com/live/123"
+
+
+def test_inject_live_item_unknown_status_falls_back_to_unknown_on_hydrate() -> None:
+    """An unrecognised status string reaches the model and maps to PodcastLiveStatus.UNKNOWN."""
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Future status",
+            "enclosures": [{"url": "https://example.com/live.mp3"}],
+            "live_status": "announced",  # not in the current spec vocabulary
+            "live_start_time": "ignored",  # not read because live_start_time is set only above
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.live_status is PodcastLiveStatus.UNKNOWN
 
 
 # --- Podcasting 2.0 podcast:value (value-for-value, read-only) ------------------------------
