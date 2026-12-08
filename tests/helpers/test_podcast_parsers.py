@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import podcastparser
 import pytest
 from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
-from music_assistant_models.enums import LinkType
+from music_assistant_models.enums import ExternalID, LinkType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import MediaItemLink
 
@@ -409,6 +409,76 @@ def test_inject_funding_tag_recognises_legacy_namespaces() -> None:
     assert _parse_funding_from_feed(feed) == [
         {"url": "https://example.com/donate", "label": "Donate"}
     ]
+
+
+# --- Podcasting 2.0 podcast:guid ------------------------------------------------------------
+
+
+def test_podcast_guid_populates_external_id() -> None:
+    """A channel-level <podcast:guid> becomes a PODCAST_GUID external id on the show."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "podcast_guid": "ead4c236-bf58-58c6-a2c6-a6b28d128cb6",
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert (ExternalID.PODCAST_GUID, "ead4c236-bf58-58c6-a2c6-a6b28d128cb6") in (
+        mass_podcast.external_ids
+    )
+
+
+def test_podcast_guid_absent_leaves_external_ids_empty() -> None:
+    """Without a <podcast:guid>, no PODCAST_GUID external id is added."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={"title": "My Show"},
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.get_external_id(ExternalID.PODCAST_GUID) is None
+
+
+def test_inject_podcast_guid_from_raw_feed() -> None:
+    """A raw <podcast:guid> under <channel> is extracted into parsed['podcast_guid']."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:guid>ead4c236-bf58-58c6-a2c6-a6b28d128cb6</podcast:guid>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["podcast_guid"] == "ead4c236-bf58-58c6-a2c6-a6b28d128cb6"
+
+
+def test_inject_podcast_guid_strips_whitespace() -> None:
+    """A <podcast:guid> with surrounding whitespace is trimmed before being stored."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:guid>
+      ead4c236-bf58-58c6-a2c6-a6b28d128cb6
+    </podcast:guid>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["podcast_guid"] == "ead4c236-bf58-58c6-a2c6-a6b28d128cb6"
+
+
+def test_inject_podcast_guid_empty_drops_the_key() -> None:
+    """A <podcast:guid> with empty text is skipped: there is nothing to match on."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel><podcast:guid>   </podcast:guid></channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "podcast_guid" not in parsed
 
 
 def test_funding_duplicate_urls_collapse_to_one_link() -> None:
