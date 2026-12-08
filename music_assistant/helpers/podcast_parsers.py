@@ -12,7 +12,7 @@ from xml.etree.ElementTree import ParseError as XMLParseError
 import podcastparser
 from aiohttp.client import ClientError, ClientResponseError, ClientTimeout
 from defusedxml.ElementTree import fromstring as parse_xml
-from music_assistant_models.enums import ContentType, ImageType, LinkType, MediaType
+from music_assistant_models.enums import ContentType, ExternalID, ImageType, LinkType, MediaType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import (
     AudioFormat,
@@ -77,6 +77,7 @@ _PODCAST_NAMESPACES = (
 _TRANSCRIPT_TAGS = frozenset(f"{{{namespace}}}transcript" for namespace in _PODCAST_NAMESPACES)
 _CHAPTERS_TAGS = frozenset(f"{{{namespace}}}chapters" for namespace in _PODCAST_NAMESPACES)
 _FUNDING_TAGS = frozenset(f"{{{namespace}}}funding" for namespace in _PODCAST_NAMESPACES)
+_GUID_TAGS = frozenset(f"{{{namespace}}}guid" for namespace in _PODCAST_NAMESPACES)
 
 # defaults for the parsed-feed cache shared by the podcast providers
 CACHE_CATEGORY_PODCAST_FEED = 0
@@ -263,6 +264,9 @@ def parse_podcast(
         )
     if links:
         mass_podcast.metadata.links = links
+    # Podcasting 2.0 podcast:guid is a UUIDv5 that stays stable across feed URLs
+    if podcast_guid := parsed_feed.get("podcast_guid"):
+        mass_podcast.add_external_id(ExternalID.PODCAST_GUID, podcast_guid)
     language = parsed_feed.get("language")
     if language is not None:
         mass_podcast.metadata.languages = UniqueList([language])
@@ -750,8 +754,9 @@ def _inject_podcast_namespace_tags(feed_url: str, feed_data: bytes, parsed: dict
     """
     Add podcast-namespace tags from the raw feed to the parsed feed.
 
-    Picks up transcripts and chapters URLs per episode, plus the show's funding links. The
-    podcastparser library does not read these on the current namespace address.
+    Picks up Podcasting 2.0 tags that podcastparser does not read on the current namespace
+    address: channel-level show identity and funding links, plus per-episode transcripts and
+    chapters URLs.
     """
     try:
         root = parse_xml(feed_data)
@@ -762,9 +767,20 @@ def _inject_podcast_namespace_tags(feed_url: str, feed_data: bytes, parsed: dict
     if channel is None:
         return
 
-    # the funding tag lives directly under <channel>, not under an <item>
+    _extract_channel_namespace_tags(feed_url, channel, parsed)
+    _extract_episode_namespace_tags(feed_url, channel, parsed)
+
+
+def _extract_channel_namespace_tags(
+    feed_url: str, channel: Element, parsed: dict[str, Any]
+) -> None:
+    """Pull channel-level podcast-namespace tags into the parsed feed."""
     funding: list[dict[str, str]] = []
     for child in channel:
+        if child.tag in _GUID_TAGS:
+            if guid_text := (child.text or "").strip():
+                parsed["podcast_guid"] = guid_text
+            continue
         if child.tag not in _FUNDING_TAGS:
             continue
         url = (child.get("url") or "").strip()
@@ -777,6 +793,11 @@ def _inject_podcast_namespace_tags(feed_url: str, feed_data: bytes, parsed: dict
     if funding:
         parsed["funding"] = funding
 
+
+def _extract_episode_namespace_tags(
+    feed_url: str, channel: Element, parsed: dict[str, Any]
+) -> None:
+    """Pull per-episode podcast-namespace tags from the raw feed and attach them to episodes."""
     # podcastparser reorders and filters the items, so they are matched on its guid
     transcripts_by_guid: dict[str, list[dict[str, str]]] = {}
     chapters_by_guid: dict[str, str] = {}
