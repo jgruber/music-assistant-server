@@ -411,6 +411,36 @@ def test_inject_funding_tag_recognises_legacy_namespaces() -> None:
     ]
 
 
+# --- Podcasting 2.0 podcast:season / podcast:episode ----------------------------------------
+
+
+def test_podcast_season_and_episode_numbers_from_podcasting_2_0_tags() -> None:
+    """
+    Podcastparser already reads <podcast:season> and <podcast:episode> numbers.
+
+    This locks in that we do not need a separate raw-feed extraction for those two tags:
+    the number is what the model carries, and podcastparser surfaces it via the same
+    'season' and 'number' keys it uses for itunes:season / itunes:episode. The optional
+    display attributes (name on season, display on episode) are a future enhancement that
+    would need a model-side field; they are intentionally not covered here.
+    """
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Ep 3",
+            "enclosures": [{"url": "https://example.com/e3.mp3"}],
+            "season": 2,
+            "number": 3,
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.season == 2
+    assert mass_episode.episode_number == 3
+
+
 # --- Podcasting 2.0 podcast:guid ------------------------------------------------------------
 
 
