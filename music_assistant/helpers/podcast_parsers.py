@@ -24,6 +24,7 @@ from music_assistant_models.media_items import (
     Podcast,
     PodcastEpisode,
     PodcastLocation,
+    PodcastRemoteFeed,
     PodcastSoundbite,
     ProviderMapping,
     UniqueList,
@@ -83,6 +84,9 @@ _GUID_TAGS = frozenset(f"{{{namespace}}}guid" for namespace in _PODCAST_NAMESPAC
 _LOCATION_TAGS = frozenset(f"{{{namespace}}}location" for namespace in _PODCAST_NAMESPACES)
 _SOUNDBITE_TAGS = frozenset(f"{{{namespace}}}soundbite" for namespace in _PODCAST_NAMESPACES)
 _LICENSE_TAGS = frozenset(f"{{{namespace}}}license" for namespace in _PODCAST_NAMESPACES)
+_PUBLISHER_TAGS = frozenset(f"{{{namespace}}}publisher" for namespace in _PODCAST_NAMESPACES)
+_PODROLL_TAGS = frozenset(f"{{{namespace}}}podroll" for namespace in _PODCAST_NAMESPACES)
+_REMOTE_ITEM_TAGS = frozenset(f"{{{namespace}}}remoteItem" for namespace in _PODCAST_NAMESPACES)
 
 # defaults for the parsed-feed cache shared by the podcast providers
 CACHE_CATEGORY_PODCAST_FEED = 0
@@ -277,6 +281,10 @@ def parse_podcast(
     if license_info := parsed_feed.get("license"):
         mass_podcast.metadata.license = license_info["identifier"]
         mass_podcast.metadata.license_url = license_info.get("url")
+    if publisher_feed := parsed_feed.get("publisher_feed"):
+        mass_podcast.metadata.publisher_feed = PodcastRemoteFeed(**publisher_feed)
+    if podroll := parsed_feed.get("podroll"):
+        mass_podcast.metadata.podroll = [PodcastRemoteFeed(**entry) for entry in podroll]
     language = parsed_feed.get("language")
     if language is not None:
         mass_podcast.metadata.languages = UniqueList([language])
@@ -815,6 +823,14 @@ def _extract_channel_namespace_tags(
             if license_info := _license_from_element(child):
                 parsed["license"] = license_info
             continue
+        if child.tag in _PUBLISHER_TAGS:
+            if publisher_feed := _publisher_feed_from_element(child):
+                parsed["publisher_feed"] = publisher_feed
+            continue
+        if child.tag in _PODROLL_TAGS:
+            if podroll := _podroll_from_element(child):
+                parsed["podroll"] = podroll
+            continue
         if child.tag not in _FUNDING_TAGS:
             continue
         url = (child.get("url") or "").strip()
@@ -826,6 +842,51 @@ def _extract_channel_namespace_tags(
         funding.append(funding_entry)
     if funding:
         parsed["funding"] = funding
+
+
+def _publisher_feed_from_element(element: Element) -> dict[str, str] | None:
+    """
+    Return the <podcast:publisher> payload, resolved from its inner <podcast:remoteItem>.
+
+    The spec wraps the actual reference in a child remoteItem (so future revisions can add
+    siblings); the feedGuid attribute on that remoteItem is required and is what makes a
+    stable match across clients.
+    """
+    for child in element:
+        if child.tag not in _REMOTE_ITEM_TAGS:
+            continue
+        if remote := _remote_feed_from_element(child):
+            return remote
+    return None
+
+
+def _remote_feed_from_element(element: Element) -> dict[str, str] | None:
+    """Return the <podcast:remoteItem> payload as a dict, or None if it has no feedGuid."""
+    feed_guid = (element.get("feedGuid") or "").strip()
+    if not feed_guid:
+        return None
+    payload: dict[str, str] = {"feed_guid": feed_guid}
+    if feed_url := (element.get("feedUrl") or "").strip():
+        payload["feed_url"] = feed_url
+    if medium := (element.get("medium") or "").strip():
+        payload["medium"] = medium
+    return payload
+
+
+def _podroll_from_element(element: Element) -> list[dict[str, str]]:
+    """
+    Return the <podcast:podroll> payload as a list of remoteItem dicts (in feed order).
+
+    An element with no usable children returns an empty list; the caller skips storage when
+    empty. Order is preserved because many publishers put their primary recommendation first.
+    """
+    feeds: list[dict[str, str]] = []
+    for child in element:
+        if child.tag not in _REMOTE_ITEM_TAGS:
+            continue
+        if remote := _remote_feed_from_element(child):
+            feeds.append(remote)
+    return feeds
 
 
 def _license_from_element(element: Element) -> dict[str, str] | None:

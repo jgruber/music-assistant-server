@@ -11,7 +11,12 @@ import pytest
 from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
 from music_assistant_models.enums import ExternalID, LinkType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
-from music_assistant_models.media_items import MediaItemLink, PodcastLocation, PodcastSoundbite
+from music_assistant_models.media_items import (
+    MediaItemLink,
+    PodcastLocation,
+    PodcastRemoteFeed,
+    PodcastSoundbite,
+)
 
 from music_assistant.helpers.podcast_parsers import (
     _MAX_TRANSCRIPT_BYTES,
@@ -499,6 +504,152 @@ def test_inject_location_with_only_whitespace_text_is_dropped() -> None:
     parsed: dict[str, Any] = {}
     _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
     assert "location" not in parsed
+
+
+# --- Podcasting 2.0 podcast:podroll ---------------------------------------------------------
+
+
+def test_podroll_populates_metadata_in_feed_order() -> None:
+    """Multiple <podcast:remoteItem> under <podcast:podroll> land on metadata.podroll."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "podroll": [
+                {"feed_guid": "aaaa", "feed_url": "https://a.example.com/feed.xml"},
+                {"feed_guid": "bbbb"},
+            ],
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.podroll == [
+        PodcastRemoteFeed(feed_guid="aaaa", feed_url="https://a.example.com/feed.xml"),
+        PodcastRemoteFeed(feed_guid="bbbb"),
+    ]
+
+
+def test_inject_podroll_reads_all_remote_items_in_order() -> None:
+    """The raw <podcast:podroll>...</podcast:podroll> is unwrapped into an ordered list."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:podroll>
+      <podcast:remoteItem feedGuid="aaaa" feedUrl="https://a.example.com/feed.xml"/>
+      <podcast:remoteItem feedGuid="bbbb" medium="podcast"/>
+    </podcast:podroll>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["podroll"] == [
+        {"feed_guid": "aaaa", "feed_url": "https://a.example.com/feed.xml"},
+        {"feed_guid": "bbbb", "medium": "podcast"},
+    ]
+
+
+def test_inject_podroll_skips_items_without_feed_guid() -> None:
+    """A remoteItem that lacks feedGuid is unmatchable; it is dropped from the list."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:podroll>
+      <podcast:remoteItem feedUrl="https://a.example.com/feed.xml"/>
+      <podcast:remoteItem feedGuid="bbbb"/>
+    </podcast:podroll>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["podroll"] == [{"feed_guid": "bbbb"}]
+
+
+def test_inject_empty_podroll_drops_the_key() -> None:
+    """A <podcast:podroll> with no usable children leaves no 'podroll' key on the parse."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel><podcast:podroll/></channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "podroll" not in parsed
+
+
+# --- Podcasting 2.0 podcast:publisher -------------------------------------------------------
+
+
+def test_publisher_feed_populates_metadata() -> None:
+    """A <podcast:publisher> wrapping a remoteItem fills metadata.publisher_feed."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "publisher_feed": {
+                "feed_guid": "aaaabbbb-1111-2222-3333-cccccccccccc",
+                "feed_url": "https://example.com/publisher.xml",
+                "medium": "publisher",
+            },
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.publisher_feed == PodcastRemoteFeed(
+        feed_guid="aaaabbbb-1111-2222-3333-cccccccccccc",
+        feed_url="https://example.com/publisher.xml",
+        medium="publisher",
+    )
+
+
+def test_inject_publisher_reads_wrapped_remote_item() -> None:
+    """The raw <podcast:publisher><podcast:remoteItem/></podcast:publisher> is unwrapped."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:publisher>
+      <podcast:remoteItem
+        feedGuid="aaaabbbb-1111-2222-3333-cccccccccccc"
+        feedUrl="https://example.com/publisher.xml"
+        medium="publisher"/>
+    </podcast:publisher>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["publisher_feed"] == {
+        "feed_guid": "aaaabbbb-1111-2222-3333-cccccccccccc",
+        "feed_url": "https://example.com/publisher.xml",
+        "medium": "publisher",
+    }
+
+
+def test_inject_publisher_without_feed_guid_is_dropped() -> None:
+    """A remoteItem that omits feedGuid cannot be matched to another feed; skip it."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:publisher>
+      <podcast:remoteItem feedUrl="https://example.com/publisher.xml"/>
+    </podcast:publisher>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "publisher_feed" not in parsed
+
+
+def test_inject_publisher_without_remote_item_is_dropped() -> None:
+    """A <podcast:publisher> without a wrapped remoteItem has nothing to point at."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:publisher/>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "publisher_feed" not in parsed
 
 
 # --- Podcasting 2.0 podcast:license ---------------------------------------------------------
