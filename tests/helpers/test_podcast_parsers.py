@@ -16,6 +16,8 @@ from music_assistant_models.media_items import (
     PodcastLocation,
     PodcastRemoteFeed,
     PodcastSoundbite,
+    PodcastValueInfo,
+    PodcastValueRecipient,
 )
 
 from music_assistant.helpers.podcast_parsers import (
@@ -504,6 +506,161 @@ def test_inject_location_with_only_whitespace_text_is_dropped() -> None:
     parsed: dict[str, Any] = {}
     _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
     assert "location" not in parsed
+
+
+# --- Podcasting 2.0 podcast:value (value-for-value, read-only) ------------------------------
+
+
+def test_channel_value_populates_payment_config_and_recipients() -> None:
+    """A channel-level <podcast:value> fills metadata.value with its recipients."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={
+            "title": "My Show",
+            "value": {
+                "type": "lightning",
+                "method": "keysend",
+                "suggested": "0.00000015000",
+                "recipients": [
+                    {"name": "Alice", "type": "node", "address": "02d5...", "split": 60.0},
+                    {"name": "Bob", "type": "node", "address": "028d...", "split": 40.0},
+                ],
+            },
+        },
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.metadata.value == PodcastValueInfo(
+        type="lightning",
+        method="keysend",
+        suggested="0.00000015000",
+        recipients=[
+            PodcastValueRecipient(name="Alice", type="node", address="02d5...", split=60.0),
+            PodcastValueRecipient(name="Bob", type="node", address="028d...", split=40.0),
+        ],
+    )
+
+
+def test_episode_value_overrides_channel_value_in_metadata() -> None:
+    """An item-level <podcast:value> is hydrated on the episode's own metadata.value."""
+    mass_episode = parse_podcast_episode(
+        episode={
+            "title": "Ep 1",
+            "enclosures": [{"url": "https://example.com/e1.mp3"}],
+            "value": {
+                "type": "lightning",
+                "method": "keysend",
+                "recipients": [
+                    {
+                        "name": "Guest",
+                        "type": "node",
+                        "address": "028d...",
+                        "split": 100.0,
+                    }
+                ],
+            },
+        },
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.metadata.value is not None
+    assert mass_episode.metadata.value.recipients == [
+        PodcastValueRecipient(name="Guest", type="node", address="028d...", split=100.0)
+    ]
+
+
+def test_inject_channel_value_reads_recipients_in_feed_order() -> None:
+    """The raw <podcast:value><podcast:valueRecipient/>...</podcast:value> is unwrapped."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>My Show</title>
+    <podcast:value type="lightning" method="keysend" suggested="0.00000015000">
+      <podcast:valueRecipient name="Alice" type="node" address="02d5..." split="60"
+        customKey="696969" customValue="abc"/>
+      <podcast:valueRecipient name="Platform" type="node" address="04ff..." split="1"
+        fee="true"/>
+    </podcast:value>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["value"] == {
+        "type": "lightning",
+        "method": "keysend",
+        "suggested": "0.00000015000",
+        "recipients": [
+            {
+                "name": "Alice",
+                "type": "node",
+                "address": "02d5...",
+                "split": 60.0,
+                "custom_key": "696969",
+                "custom_value": "abc",
+            },
+            {
+                "name": "Platform",
+                "type": "node",
+                "address": "04ff...",
+                "split": 1.0,
+                "fee": True,
+            },
+        ],
+    }
+
+
+def test_inject_value_drops_recipients_missing_required_fields() -> None:
+    """A recipient missing any of name/type/address/split is dropped from the list."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:value type="lightning" method="keysend">
+      <podcast:valueRecipient type="node" address="x" split="50"/>
+      <podcast:valueRecipient name="NoAddress" type="node" split="50"/>
+      <podcast:valueRecipient name="BadSplit" type="node" address="x" split="abc"/>
+      <podcast:valueRecipient name="Negative" type="node" address="x" split="-5"/>
+      <podcast:valueRecipient name="Good" type="node" address="x" split="100"/>
+    </podcast:value>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert parsed["value"]["recipients"] == [
+        {"name": "Good", "type": "node", "address": "x", "split": 100.0}
+    ]
+
+
+def test_inject_value_drops_when_no_recipients_valid() -> None:
+    """A <podcast:value> without a single usable recipient leaves no 'value' key."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:value type="lightning" method="keysend">
+      <podcast:valueRecipient type="node" address="x" split="50"/>
+    </podcast:value>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "value" not in parsed
+
+
+def test_inject_value_drops_when_type_or_method_missing() -> None:
+    """Both type and method are required on the <podcast:value> element."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:value method="keysend">
+      <podcast:valueRecipient name="A" type="node" address="x" split="100"/>
+    </podcast:value>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    assert "value" not in parsed
 
 
 # --- Podcasting 2.0 podcast:podroll ---------------------------------------------------------

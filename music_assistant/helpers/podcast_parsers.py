@@ -26,6 +26,8 @@ from music_assistant_models.media_items import (
     PodcastLocation,
     PodcastRemoteFeed,
     PodcastSoundbite,
+    PodcastValueInfo,
+    PodcastValueRecipient,
     ProviderMapping,
     UniqueList,
 )
@@ -87,6 +89,10 @@ _LICENSE_TAGS = frozenset(f"{{{namespace}}}license" for namespace in _PODCAST_NA
 _PUBLISHER_TAGS = frozenset(f"{{{namespace}}}publisher" for namespace in _PODCAST_NAMESPACES)
 _PODROLL_TAGS = frozenset(f"{{{namespace}}}podroll" for namespace in _PODCAST_NAMESPACES)
 _REMOTE_ITEM_TAGS = frozenset(f"{{{namespace}}}remoteItem" for namespace in _PODCAST_NAMESPACES)
+_VALUE_TAGS = frozenset(f"{{{namespace}}}value" for namespace in _PODCAST_NAMESPACES)
+_VALUE_RECIPIENT_TAGS = frozenset(
+    f"{{{namespace}}}valueRecipient" for namespace in _PODCAST_NAMESPACES
+)
 
 # defaults for the parsed-feed cache shared by the podcast providers
 CACHE_CATEGORY_PODCAST_FEED = 0
@@ -285,6 +291,8 @@ def parse_podcast(
         mass_podcast.metadata.publisher_feed = PodcastRemoteFeed(**publisher_feed)
     if podroll := parsed_feed.get("podroll"):
         mass_podcast.metadata.podroll = [PodcastRemoteFeed(**entry) for entry in podroll]
+    if value_info := parsed_feed.get("value"):
+        mass_podcast.metadata.value = _hydrate_value(value_info)
     language = parsed_feed.get("language")
     if language is not None:
         mass_podcast.metadata.languages = UniqueList([language])
@@ -536,6 +544,10 @@ def parse_podcast_episode(
     if episode_license := episode.get("license"):
         mass_episode.metadata.license = episode_license["identifier"]
         mass_episode.metadata.license_url = episode_license.get("url")
+
+    # Podcasting 2.0 podcast:value, item-level overrides the show-level default
+    if episode_value := episode.get("value"):
+        mass_episode.metadata.value = _hydrate_value(episode_value)
 
     # inline chapters (Podlove Simple Chapters, parsed by podcastparser)
     if chapters := episode.get("chapters"):
@@ -831,6 +843,10 @@ def _extract_channel_namespace_tags(
             if podroll := _podroll_from_element(child):
                 parsed["podroll"] = podroll
             continue
+        if child.tag in _VALUE_TAGS:
+            if value_info := _value_from_element(child):
+                parsed["value"] = value_info
+            continue
         if child.tag not in _FUNDING_TAGS:
             continue
         url = (child.get("url") or "").strip()
@@ -887,6 +903,82 @@ def _podroll_from_element(element: Element) -> list[dict[str, str]]:
         if remote := _remote_feed_from_element(child):
             feeds.append(remote)
     return feeds
+
+
+def _hydrate_value(payload: dict[str, Any]) -> PodcastValueInfo:
+    """Turn a parsed value dict into a PodcastValueInfo (recipients included)."""
+    return PodcastValueInfo(
+        type=payload["type"],
+        method=payload["method"],
+        suggested=payload.get("suggested"),
+        recipients=[PodcastValueRecipient(**recipient) for recipient in payload["recipients"]],
+    )
+
+
+def _value_from_element(element: Element) -> dict[str, Any] | None:
+    """
+    Return the <podcast:value> payload as a dict, or None if it has no valid recipients.
+
+    The spec requires type and method on the outer element and at least one valueRecipient
+    with name, type, address, and split. A value declaration with no valid recipients cannot
+    actually pay anyone, so it is dropped.
+    """
+    value_type = (element.get("type") or "").strip()
+    method = (element.get("method") or "").strip()
+    if not value_type or not method:
+        return None
+    recipients: list[dict[str, Any]] = []
+    for child in element:
+        if child.tag not in _VALUE_RECIPIENT_TAGS:
+            continue
+        if recipient := _value_recipient_from_element(child):
+            recipients.append(recipient)
+    if not recipients:
+        return None
+    payload: dict[str, Any] = {
+        "type": value_type,
+        "method": method,
+        "recipients": recipients,
+    }
+    if suggested := (element.get("suggested") or "").strip():
+        payload["suggested"] = suggested
+    return payload
+
+
+def _value_recipient_from_element(element: Element) -> dict[str, Any] | None:
+    """
+    Return the <podcast:valueRecipient> payload as a dict, or None if unusable.
+
+    The spec requires name, type, address, and split. split is a numeric string the feed
+    publisher chose (integers that sum to 100 is the convention, but the spec allows any
+    real number); a non-numeric or negative split cannot be used as a weight, so the
+    recipient is dropped. custom_key/custom_value are a payment-method-specific pair.
+    """
+    name = (element.get("name") or "").strip()
+    recipient_type = (element.get("type") or "").strip()
+    address = (element.get("address") or "").strip()
+    raw_split = (element.get("split") or "").strip()
+    if not (name and recipient_type and address and raw_split):
+        return None
+    try:
+        split = float(raw_split)
+    except ValueError:
+        return None
+    if split < 0:
+        return None
+    payload: dict[str, Any] = {
+        "name": name,
+        "type": recipient_type,
+        "address": address,
+        "split": split,
+    }
+    if (element.get("fee") or "").strip().lower() == "true":
+        payload["fee"] = True
+    if custom_key := (element.get("customKey") or "").strip():
+        payload["custom_key"] = custom_key
+    if custom_value := (element.get("customValue") or "").strip():
+        payload["custom_value"] = custom_value
+    return payload
 
 
 def _license_from_element(element: Element) -> dict[str, str] | None:
@@ -951,6 +1043,8 @@ def _extract_episode_namespace_tags(
             episode["soundbites"] = episode_tags["soundbites"]
         if episode_tags["license"]:
             episode["license"] = episode_tags["license"]
+        if episode_tags["value"]:
+            episode["value"] = episode_tags["value"]
 
 
 def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]:
@@ -966,6 +1060,7 @@ def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]
     location: dict[str, str] | None = None
     soundbites: list[dict[str, Any]] = []
     license_info: dict[str, str] | None = None
+    item_value: dict[str, Any] | None = None
     for child in item:
         if child.tag in _LOCATION_TAGS:
             if loc := _location_from_element(child):
@@ -978,6 +1073,10 @@ def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]
         if child.tag in _LICENSE_TAGS:
             if lic := _license_from_element(child):
                 license_info = lic
+            continue
+        if child.tag in _VALUE_TAGS:
+            if value_info := _value_from_element(child):
+                item_value = value_info
             continue
         url = child.get("url")
         if not url:
@@ -999,6 +1098,7 @@ def _extract_item_namespace_tags(feed_url: str, item: Element) -> dict[str, Any]
         "location": location,
         "soundbites": soundbites,
         "license": license_info,
+        "value": item_value,
     }
 
 
