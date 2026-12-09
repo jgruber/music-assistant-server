@@ -248,15 +248,40 @@ class PodcastIndexProvider(MusicProvider):
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """
-        Yield library podcasts (feed URLs stored in CONF_STORED_PODCASTS), enriched with P2.0 fields.
+        Yield library podcasts the provider tracks, enriched with Podcasting 2.0 fields.
 
-        Each stored feed URL is looked up on Podcast Index (for the stable numeric id and
-        podcastGuid/funding/value), then overlaid with the show's RSS feed for the P2.0
-        fields PI's JSON does not provide (podroll, publisher, license, location, totals).
+        Two sources are unioned:
+          * feed URLs the user explicitly added via library_add (CONF_STORED_PODCASTS)
+          * feed URLs attached to existing library podcasts whose provider_mapping points
+            at this PI instance — a backfill for items added before the stored-podcasts
+            config existed, so a one-time sync hydrates their P2.0 metadata too.
+
+        Each URL is looked up on Podcast Index (for the stable numeric id + the JSON P2.0
+        fields: podcastGuid, funding, value, location) and then overlaid with the RSS feed
+        for the show-level P2.0 tags PI's JSON does not expose (podroll, publisher,
+        license, license_url).
         """
         stored_urls = cast("list[str]", self.get_config_value(CONF_STORED_PODCASTS)) or []
-        self.logger.debug("get_library_podcasts yielding for %d stored urls", len(stored_urls))
-        for feed_url in stored_urls:
+        urls: list[str] = list(stored_urls)
+        seen = set(urls)
+        try:
+            library = await self.mass.music.podcasts.library_items(
+                provider=self.instance_id, limit=10000, summary=False
+            )
+            for lp in library:
+                for pm in lp.provider_mappings:
+                    if pm.provider_instance == self.instance_id and pm.url and pm.url not in seen:
+                        urls.append(pm.url)
+                        seen.add(pm.url)
+        except Exception as err:  # noqa: BLE001 - backfill is best-effort
+            self.logger.debug("library-podcasts backfill failed: %s", err)
+        self.logger.debug(
+            "get_library_podcasts yielding %d urls (%d stored + %d backfilled from library)",
+            len(urls),
+            len(stored_urls),
+            len(urls) - len(stored_urls),
+        )
+        for feed_url in urls:
             podcast = await self._load_library_podcast(feed_url)
             if podcast:
                 yield podcast
