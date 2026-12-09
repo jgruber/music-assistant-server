@@ -48,6 +48,9 @@ class PodcastLiveTracker:
         # previous live-status snapshots keyed by podcast uri → list[PodcastEpisode]
         self._prev: dict[str, list[PodcastEpisode]] = {}
         self._wake_event = asyncio.Event()
+        # First pass primes the cache silently; without this every pending liveItem
+        # already in the feed on server start would fire PODCAST_LIVE_SCHEDULED again.
+        self._primed = False
 
     def start(self) -> None:
         """Start the tracker loop. Safe to call more than once; a running loop is left alone."""
@@ -118,19 +121,21 @@ class PodcastLiveTracker:
                 # no liveItems means nothing to track; clear any residue from a prior refresh
                 self._prev.pop(podcast_uri, None)
                 continue
-            prev = self._prev.get(podcast_uri, [])
-            for event_type, episode in detect_live_status_transitions(prev, episodes):
-                self.logger.info(
-                    "liveItem transition %s for %s (%s)",
-                    event_type.value,
-                    podcast.name,
-                    episode.name,
-                )
-                self.mass.signal_event(event_type, object_id=episode.uri, data=episode)
+            if self._primed:
+                prev = self._prev.get(podcast_uri, [])
+                for event_type, episode in detect_live_status_transitions(prev, episodes):
+                    self.logger.info(
+                        "liveItem transition %s for %s (%s)",
+                        event_type.value,
+                        podcast.name,
+                        episode.name,
+                    )
+                    self.mass.signal_event(event_type, object_id=episode.uri, data=episode)
             self._prev[podcast_uri] = live_now
             podcast_earliest = next_live_refresh(live_now, now=now)
             if podcast_earliest is not None and (earliest is None or podcast_earliest < earliest):
                 earliest = podcast_earliest
+        self._primed = True
         return earliest
 
     async def _fetch_episodes(self, podcast: Podcast) -> list[PodcastEpisode]:

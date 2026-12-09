@@ -90,6 +90,15 @@ RUN uv pip install \
     --no-cache \
     "music-assistant@dist/music_assistant-${MASS_VERSION}-py3-none-any.whl"
 
+# Fork-only: if a music_assistant_frontend wheel is shipped alongside the server wheel
+# in dist/, override the pinned public release with the local build. Lets the fork
+# ship UI changes without publishing a frontend release. On stock upstream builds the
+# glob matches nothing and the step is a no-op.
+RUN if ls dist/music_assistant_frontend-*.whl >/dev/null 2>&1; then \
+      echo "Installing custom frontend wheel from dist/" && \
+      uv pip install --force-reinstall --no-deps dist/music_assistant_frontend-*.whl; \
+    fi
+
 COPY --from=cliairplay /cliairplay /tmp/cliairplay
 RUN SITE_PACKAGES="$("$VIRTUAL_ENV/bin/python" -c \
         'import sysconfig; print(sysconfig.get_path("purelib"))')" \
