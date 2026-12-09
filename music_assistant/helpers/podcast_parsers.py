@@ -540,7 +540,7 @@ def parse_podcast_episode(
     if performers := parse_podcast_persons(episode.get("persons")):
         mass_episode.metadata.performers = set(performers)
 
-    _apply_episode_podcasting_2_0_tags(episode, mass_episode)
+    apply_episode_podcasting_2_0_tags(episode, mass_episode)
 
     # inline chapters (Podlove Simple Chapters, parsed by podcastparser)
     if chapters := episode.get("chapters"):
@@ -983,7 +983,7 @@ def _podroll_from_element(element: Element) -> list[dict[str, str]]:
     return feeds
 
 
-def _apply_episode_podcasting_2_0_tags(
+def apply_episode_podcasting_2_0_tags(
     episode: dict[str, Any], mass_episode: PodcastEpisode
 ) -> None:
     """

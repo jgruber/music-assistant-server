@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import time
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from music_assistant_models.enums import ContentType, ImageType, LinkType, MediaType
+from music_assistant_models.enums import ContentType, ExternalID, ImageType, LinkType, MediaType
 from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
@@ -22,6 +23,10 @@ from music_assistant_models.media_items import (
     MediaItemLink,
     Podcast,
     PodcastEpisode,
+    PodcastLocation,
+    PodcastRemoteFeed,
+    PodcastValueInfo,
+    PodcastValueRecipient,
     ProviderMapping,
     UniqueList,
 )
@@ -169,7 +174,134 @@ def parse_podcast_from_feed(
     if language:
         podcast.metadata.languages = UniqueList([language])
 
+    _apply_p2_fields(podcast, feed_data)
+
     return podcast
+
+
+def _apply_p2_fields(podcast: Podcast, feed_data: dict[str, Any]) -> None:
+    """
+    Populate Podcasting 2.0 fields from a Podcast Index feed JSON object.
+
+    Covers podcastGuid, funding, value and location. podroll / publisher / podcast:license
+    are not in the feed API response and are enriched by parsing the feed's RSS XML
+    separately when a library item is loaded.
+    """
+    # Route podcast:guid through add_external_id so uniqueness enforcement runs
+    if (guid := feed_data.get("podcastGuid")) and isinstance(guid, str):
+        podcast.add_external_id(ExternalID.PODCAST_GUID, guid)
+
+    # podcast:funding entries — the API may return either a dict or a list of dicts
+    links: set[MediaItemLink] = set(podcast.metadata.links or ())
+    raw_funding = feed_data.get("funding")
+    if isinstance(raw_funding, dict):
+        raw_funding = [raw_funding]
+    for entry in raw_funding or ():
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url")
+        if not url:
+            continue
+        links.add(
+            MediaItemLink(
+                type=LinkType.FUNDING,
+                url=url,
+                name=entry.get("message") or None,
+            )
+        )
+    if links:
+        podcast.metadata.links = links
+
+    # Value-for-value split (podcast:value)
+    raw_value = feed_data.get("value")
+    if isinstance(raw_value, dict):
+        model = raw_value.get("model") or {}
+        destinations = raw_value.get("destinations") or []
+        value_type = model.get("type")
+        value_method = model.get("method")
+        recipients = []
+        for d in destinations:
+            if not isinstance(d, dict):
+                continue
+            name = d.get("name")
+            address = d.get("address")
+            rtype = d.get("type")
+            split = d.get("split")
+            if name is None or address is None or rtype is None or split is None:
+                continue
+            try:
+                split_f = float(split)
+            except TypeError, ValueError:
+                continue
+            recipients.append(
+                PodcastValueRecipient(
+                    name=str(name),
+                    type=str(rtype),
+                    address=str(address),
+                    split=split_f,
+                    fee=bool(d.get("fee", False)),
+                    custom_key=str(d["customKey"]) if d.get("customKey") else None,
+                    custom_value=str(d["customValue"]) if d.get("customValue") else None,
+                )
+            )
+        if value_type and value_method and recipients:
+            podcast.metadata.value = PodcastValueInfo(
+                type=str(value_type),
+                method=str(value_method),
+                suggested=str(model["suggested"]) if model.get("suggested") else None,
+                recipients=recipients,
+            )
+
+    # podcast:location (not always provided by the API, but map when present)
+    raw_loc = feed_data.get("location")
+    if isinstance(raw_loc, dict):
+        loc_name = raw_loc.get("name")
+        if loc_name:
+            podcast.metadata.location = PodcastLocation(
+                name=str(loc_name),
+                geo=str(raw_loc["geo"]) if raw_loc.get("geo") else None,
+                osm=str(raw_loc["osm"]) if raw_loc.get("osm") else None,
+            )
+
+
+def enrich_podcast_from_rss(podcast: Podcast, parsed_feed: dict[str, Any]) -> None:
+    """
+    Merge Podcasting 2.0 fields from a parsed RSS feed into a Podcast object.
+
+    The parsed_feed is the dict produced by podcastparser (same shape used by the
+    podcastfeed provider). Only fields the Podcast Index JSON API cannot provide are
+    overlaid: podroll, publisher_feed, license, license_url, location, soundbite-free
+    show-level metadata. P2.0 fields already set from the PI JSON (funding, value,
+    podcast_guid) are left in place; they match RSS anyway for well-formed feeds.
+    """
+    md = podcast.metadata
+
+    # List of related shows (podcast:podroll)
+    if podroll := parsed_feed.get("podroll"):
+        with contextlib.suppress(TypeError):
+            md.podroll = [
+                PodcastRemoteFeed(**entry) for entry in podroll if isinstance(entry, dict)
+            ]
+
+    # Publisher feed reference (podcast:publisher)
+    if (publisher_feed := parsed_feed.get("publisher_feed")) and isinstance(publisher_feed, dict):
+        with contextlib.suppress(TypeError):
+            md.publisher_feed = PodcastRemoteFeed(**publisher_feed)
+
+    # License tag (podcast:license)
+    if (license_info := parsed_feed.get("license")) and isinstance(license_info, dict):
+        md.license = license_info.get("identifier") or md.license
+        md.license_url = license_info.get("url") or md.license_url
+
+    # Fill the geographic location (podcast:location) only when PI did not already provide one
+    if not md.location and (location := parsed_feed.get("location")) and isinstance(location, dict):
+        with contextlib.suppress(TypeError):
+            md.location = PodcastLocation(**location)
+
+    # total_episodes: trust RSS over PI's possibly-stale count
+    episodes = parsed_feed.get("episodes") or []
+    if episodes:
+        podcast.total_episodes = len(episodes)
 
 
 def parse_episode_from_data(
