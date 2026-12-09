@@ -385,6 +385,10 @@ class PodcastIndexProvider(MusicProvider):
                 mass_item_id=live_item_id,
             )
             if ep_obj:
+                # parse_podcast_episode populates episode body only; the liveItem-only
+                # Podcasting 2.0 fields (live_status, live_*_time, content_links, nested
+                # value/location/license) ride the same overlay regular episodes use.
+                apply_episode_podcasting_2_0_tags(live_ep, ep_obj)
                 yield ep_obj
 
     @use_cache(43200)  # Cache for 12 hours
