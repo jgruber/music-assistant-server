@@ -2,7 +2,7 @@ name: Fork Docker image
 
 on:
   push:
-    branches: [main]
+    branches: [main, p2/funding-deploy]
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -50,6 +50,10 @@ jobs:
             refs/heads/main)
               VERSION="0.0.0+fork.${SHA_SHORT}"
               CHANNEL="main"
+              ;;
+            refs/heads/p2/funding-deploy)
+              VERSION="0.0.0+p2.${SHA_SHORT}"
+              CHANNEL="p2-funding"
               ;;
             *)
               VERSION="0.0.0+dev.${SHA_SHORT}"
@@ -126,6 +130,9 @@ jobs:
               ;;
             main)
               TAGS="${REF}:latest,${REF}:main,${REF}:main-${{ steps.version.outputs.sha_short }}"
+              ;;
+            p2-funding)
+              TAGS="${REF}:p2-funding,${REF}:p2-funding-${{ steps.version.outputs.sha_short }}"
               ;;
             *)
               TAGS="${REF}:dev-${{ steps.version.outputs.sha_short }}"
