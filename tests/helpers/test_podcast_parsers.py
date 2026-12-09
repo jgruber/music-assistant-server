@@ -709,6 +709,66 @@ def test_inject_live_item_adds_episode_shaped_entry() -> None:
     assert parsed["episodes"][1] == {"guid": "existing-episode"}
 
 
+def test_inject_live_item_pulls_nested_podcasting_2_0_tags() -> None:
+    """A liveItem may declare the same P2.0 tags a regular item does — they must survive."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:liveItem status="live" start="2026-12-25T18:00:00Z">
+      <title>Live from Austin</title>
+      <enclosure url="https://example.com/live.mp3" type="audio/mpeg"/>
+      <podcast:location geo="geo:30.2672,-97.7431">Austin, TX</podcast:location>
+      <podcast:license url="https://example.com/l">CC-BY-4.0</podcast:license>
+      <podcast:value type="lightning" method="keysend">
+        <podcast:valueRecipient name="Host" type="node" address="02..." split="100"/>
+      </podcast:value>
+    </podcast:liveItem>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    live = parsed["episodes"][0]
+    assert live["location"] == {
+        "name": "Austin, TX",
+        "geo": "geo:30.2672,-97.7431",
+    }
+    assert live["license"] == {"identifier": "CC-BY-4.0", "url": "https://example.com/l"}
+    assert live["value"] == {
+        "type": "lightning",
+        "method": "keysend",
+        "recipients": [{"name": "Host", "type": "node", "address": "02...", "split": 100.0}],
+    }
+
+
+def test_live_episode_hydrates_nested_location_license_value() -> None:
+    """End-to-end: a liveItem with nested P2.0 tags produces a fully-hydrated episode."""
+    feed = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <podcast:liveItem status="live" start="2026-12-25T18:00:00Z">
+      <title>Live show</title>
+      <guid isPermaLink="false">live-1</guid>
+      <enclosure url="https://example.com/live.mp3" type="audio/mpeg"/>
+      <podcast:location>Austin, TX</podcast:location>
+      <podcast:license>CC-BY-4.0</podcast:license>
+    </podcast:liveItem>
+  </channel>
+</rss>"""
+    parsed: dict[str, Any] = {}
+    _inject_podcast_namespace_tags("https://example.com/feed.xml", feed, parsed)
+    mass_episode = parse_podcast_episode(
+        episode=parsed["episodes"][0],
+        prov_podcast_id="podcast-1",
+        position=1,
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_episode is not None
+    assert mass_episode.live_status is PodcastLiveStatus.LIVE
+    assert mass_episode.metadata.location == PodcastLocation(name="Austin, TX")
+    assert mass_episode.metadata.license == "CC-BY-4.0"
+
+
 def test_inject_live_item_without_enclosure_but_with_content_link_is_kept() -> None:
     """A liveItem with no audio enclosure but a contentLink alternate stream still parses."""
     feed = b"""<?xml version="1.0" encoding="UTF-8"?>

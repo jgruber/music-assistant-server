@@ -1052,6 +1052,10 @@ def _live_item_to_episode(feed_url: str, element: Element) -> dict[str, Any] | N
     The spec requires status plus start. A liveItem without either carries no information
     the UI can act on, so it is dropped. The inner enclosures mirror RSS <enclosure> so
     the same stream-url picker that handles recorded episodes can play a live stream.
+
+    Nested Podcasting 2.0 tags (location, license, value, and so on) on a liveItem land
+    on the resulting episode the same way they land on a regular item, so a live show can
+    carry geographic context or a per-stream value split just like a recorded one.
     """
     status = (element.get("status") or "").strip().lower()
     start_raw = (element.get("start") or "").strip()
@@ -1104,6 +1108,14 @@ def _live_item_to_episode(feed_url: str, element: Element) -> dict[str, Any] | N
         return None
     if content_links:
         episode["content_links"] = content_links
+    # pull nested P2.0 tags (location, license, value, soundbites, transcripts, chapters)
+    # off the liveItem exactly as the regular item path does
+    nested = _extract_item_namespace_tags(feed_url, element)
+    for key in ("transcripts", "location", "soundbites", "license", "value"):
+        if nested[key]:
+            episode[key] = nested[key]
+    if nested["chapters_url"]:
+        episode["chapters_json_url"] = nested["chapters_url"]
     return episode
 
 
