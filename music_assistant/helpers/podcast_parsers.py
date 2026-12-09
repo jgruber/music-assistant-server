@@ -1007,10 +1007,13 @@ def apply_episode_podcasting_2_0_tags(
         mass_episode.metadata.value = _hydrate_value(episode_value)
     if live_status := episode.get("live_status"):
         mass_episode.live_status = PodcastLiveStatus(live_status)
-    if live_start_time := episode.get("live_start_time"):
-        mass_episode.live_start_time = live_start_time
-    if live_end_time := episode.get("live_end_time"):
-        mass_episode.live_end_time = live_end_time
+    # live_* times round-trip through the podcastparser-dict cache as ISO strings; keep the
+    # coercion here so a fresh parse (datetime) and a cache hit (str) both produce a
+    # datetime on mass_episode, which mashumaro's to_dict needs when it isoformats the value.
+    if (live_start_time := episode.get("live_start_time")) is not None:
+        mass_episode.live_start_time = _coerce_to_datetime(live_start_time)
+    if (live_end_time := episode.get("live_end_time")) is not None:
+        mass_episode.live_end_time = _coerce_to_datetime(live_end_time)
     # <podcast:contentLink> alternate streams land on metadata.links so clients can offer a
     # "watch on YouTube" button during the stream
     if content_links := episode.get("content_links"):
@@ -1145,6 +1148,15 @@ def _parse_iso_datetime(value: str) -> datetime | None:
         return datetime.fromisoformat(normalized)
     except ValueError:
         return None
+
+
+def _coerce_to_datetime(value: Any) -> datetime | None:
+    """Return a datetime for value (datetime, or ISO string from the feed cache), or None."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return _parse_iso_datetime(value)
+    return None
 
 
 def _hydrate_value(payload: dict[str, Any]) -> PodcastValueInfo:
