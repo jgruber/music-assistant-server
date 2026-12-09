@@ -149,6 +149,7 @@ from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.controllers.music.media.podcasts import PodcastsController
 from music_assistant.controllers.music.media.radio import RadioController
 from music_assistant.controllers.music.media.tracks import TracksController
+from music_assistant.controllers.music.podcast_live_tracker import PodcastLiveTracker
 from music_assistant.controllers.music.recency import RecencyEngine
 from music_assistant.controllers.music.recommendations.controller import (
     RecommendationsController,
@@ -466,6 +467,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self.playlists = PlaylistController(self.mass)
         self.audiobooks = AudiobooksController(self.mass)
         self.podcasts = PodcastsController(self.mass)
+        self.podcast_live_tracker = PodcastLiveTracker(self.mass)
         self.genres = GenreController(self.mass)
         self.recommendations = RecommendationsController(self.mass)
         self.recency = RecencyEngine(self.mass)
@@ -582,9 +584,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self._register_unavailable_mapping_check_task()
         self.genres.register_scheduled_scan_task()
         self.genres.resume_pending_rebuild()
+        self.podcast_live_tracker.start()
 
     async def close(self) -> None:
         """Cleanup on exit."""
+        await self.podcast_live_tracker.stop()
         if self._database:
             await self._database.close()
 
