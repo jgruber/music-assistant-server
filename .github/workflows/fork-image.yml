@@ -21,10 +21,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Base image version. Must match upstream's BASE_IMAGE_VERSION_{STABLE,BETA,NIGHTLY}
-  # for the tag we track (upstream release.yml): stable=1.6.3 (av 16.1.0), beta/nightly=1.7.1
-  # (av 19.0.2). Keep this in sync with requirements_all.txt's `av==` pin.
-  BASE_IMAGE_VERSION: "1.7.1"
+  # Base image version. Must match the ARG default in Dockerfile (which upstream keeps in
+  # sync with its own release pins). 1.9.0 is the first base that ships shairport-sync 5.9
+  # from source with the blockaudio backend, required by the airplay_receiver provider
+  # (1.7.1 shipped a distro 4.3.7 which the provider refuses to use). Keep this in sync
+  # with the Dockerfile ARG and with requirements_all.txt's `av==` pin.
+  BASE_IMAGE_VERSION: "1.9.0"
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/music-assistant-server
 
