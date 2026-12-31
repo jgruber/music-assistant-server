@@ -2631,19 +2631,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             prov_map.in_library = True
                         library_item = await self.mass.music.podcasts.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
-                    elif (
-                        self._library_item_needs_update(sync_details, prov_item)
-                        # the genre scan drops any genre link missing from the saved
-                        # genres, so new provider genres must be saved to keep their links
-                        or not set(prov_item.metadata.genres or ()) <= sync_details.genres
-                        or episode_count_changed
-                    ):
+                    else:
+                        # Podcasts refetch the full feed on every sync anyway; the merge
+                        # in update_item_in_library is cheap, and skipping it loses later
+                        # feed-level changes to P2.0 metadata (location, license, podroll,
+                        # publisher_feed, value, soundbites) whenever the title/mapping/
+                        # episode-count gates don't trip.
                         library_item = await self.mass.music.podcasts.update_item_in_library(
                             sync_details.item_id, prov_item
                         )
                         db_id = int(library_item.item_id)
-                    else:
-                        db_id = sync_details.item_id
                     cur_db_ids.add(db_id)
                     if prov_item.favorite is not None:
                         await self.mass.music.favorites.record_from_provider(

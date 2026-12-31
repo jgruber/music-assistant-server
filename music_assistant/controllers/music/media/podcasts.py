@@ -41,6 +41,7 @@ from music_assistant.helpers.compare import (
 )
 from music_assistant.helpers.database import UNSET
 from music_assistant.helpers.json import serialize_to_json
+from music_assistant.helpers.podcast_parsers import refresh_cached_podcast
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
     MusicProvider,
@@ -89,6 +90,24 @@ class PodcastsController(MediaControllerBase[Podcast]):
         )
         self.mass.register_api_command(
             f"music/{api_base}/podcast_versions", self.versions, required_scope=Scope.LIBRARY_READ
+        )
+        # live_summary reads a snapshot of the PodcastLiveTracker's pending/live cache so
+        # the frontend can decorate listings and detail pages with a liveItem badge on
+        # mount, without having to walk every library podcast's episode list.
+        self.mass.register_api_command(
+            f"music/{api_base}/live_summary",
+            self.live_summary,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
+        )
+        # resolve_feed turns a Podcasting 2.0 podroll / publisher feed URL into a
+        # preview + library-status payload so the UI can show a proper card instead of
+        # linking users straight to raw RSS XML.
+        self.mass.register_api_command(
+            f"music/{api_base}/resolve_feed",
+            self.resolve_feed,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
         )
 
     @property
@@ -186,6 +205,78 @@ class PodcastsController(MediaControllerBase[Podcast]):
                 reachable_via=reachable_via,
                 random_seed=random_seed,
             )
+        return result
+
+    async def live_summary(self) -> dict[str, dict[str, Any]]:
+        """
+        Return the current Podcasting 2.0 liveItem state across the user's library.
+
+        Delegates to ``PodcastLiveTracker.live_summary`` so the frontend can decorate
+        listings and detail pages with pending/live badges without having to fetch
+        episode lists per podcast.
+        """
+        return self.mass.music.podcast_live_tracker.live_summary()
+
+    async def resolve_feed(self, feed_url: str) -> dict[str, Any]:
+        """
+        Resolve a raw podcast feed URL into a lightweight preview + library status.
+
+        Used by the UI to turn ``<podcast:podroll>`` and ``<podcast:publisher>``
+        references (which carry only feed URLs) into actionable cards: if the feed
+        is already in the user's library the card links to the existing podcast
+        detail page; otherwise it offers an "add to library" action.
+        """
+        result: dict[str, Any] = {
+            "feed_url": feed_url,
+            "title": None,
+            "author": None,
+            "image_url": None,
+            "feed_guid": None,
+            "library_item_uri": None,
+        }
+        try:
+            parsed = await refresh_cached_podcast(
+                mass=self.mass,
+                provider_instance_id="podroll_preview",
+                feed_url=feed_url,
+            )
+        except MediaNotFoundError as err:
+            # Feed host returned 404/410: the feed is permanently gone
+            result["error"] = str(err)
+            result["error_kind"] = "gone"
+            return result
+        except Exception as err:  # noqa: BLE001
+            result["error"] = str(err)
+            result["error_kind"] = "unavailable"
+            return result
+        result["title"] = parsed.get("title")
+        result["author"] = parsed.get("itunes_author") or parsed.get("author")
+        if cover := parsed.get("cover_url") or parsed.get("itunes_image"):
+            result["image_url"] = cover
+        if guid := parsed.get("podcast_guid"):
+            result["feed_guid"] = guid
+        # see if the feed is already represented in the user's library; match on both
+        # provider mapping URL and (for feeds whose mapping URL is None) the parsed
+        # title + guid pair
+        try:
+            library = await self.mass.music.podcasts.library_items(limit=10000, summary=False)
+        except Exception:  # noqa: BLE001
+            return result
+        normalised = feed_url.rstrip("/")
+        for lp in library:
+            for pm in lp.provider_mappings:
+                if pm.url and pm.url.rstrip("/") == normalised:
+                    result["library_item_uri"] = lp.uri
+                    return result
+            if result["feed_guid"]:
+                for ext in lp.external_ids or ():
+                    if (
+                        isinstance(ext, (list, tuple))
+                        and len(ext) == 2
+                        and ext[1] == result["feed_guid"]
+                    ):
+                        result["library_item_uri"] = lp.uri
+                        return result
         return result
 
     async def episodes(  # noqa: PLR0913

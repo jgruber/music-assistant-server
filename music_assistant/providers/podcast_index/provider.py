@@ -723,7 +723,7 @@ class PodcastIndexProvider(MusicProvider):
     async def _browse_trending(self) -> list[Podcast]:
         """Browse trending podcasts."""
         try:
-            return await self._fetch_podcasts("podcasts/trending", {"max": 50})
+            return await self._fetch_podcasts("podcasts/trending", {"max": 200})
         except ProviderUnavailableError, InvalidDataError, LoginFailed:
             raise
         except Exception as err:
@@ -736,7 +736,7 @@ class PodcastIndexProvider(MusicProvider):
     async def _browse_recent_episodes(self) -> list[PodcastEpisode]:
         """Browse recent episodes."""
         try:
-            response = await self._api_request("recent/episodes", params={"max": 50})
+            response = await self._api_request("recent/episodes", params={"max": 200})
 
             episodes = []
             for episode_data in response.get("items", []):
@@ -795,11 +795,18 @@ class PodcastIndexProvider(MusicProvider):
 
     @use_cache(43200)  # Cache for 12 hours
     async def _browse_category_podcasts(self, category_name: str) -> list[Podcast]:
-        """Browse podcasts in a specific category using search."""
+        """Browse podcasts in a specific category using PI's category filter."""
         try:
-            # Search for podcasts using the category name directly
+            # `trending?cat=<name>` filters *by category membership* (what the user
+            # actually wants when picking "Christianity" out of the category list).
+            # The previous implementation did a free-text `byterm` search for the
+            # category name, which only returned podcasts whose name contained
+            # that word — a show like "We Get To Do This" (categorized as
+            # Christianity) wouldn't appear because its title doesn't say
+            # "Christianity".
             search_response = await self._api_request(
-                "search/byterm", params={"q": category_name, "max": 50}
+                "podcasts/trending",
+                params={"cat": category_name, "max": 500},
             )
 
             podcasts = []

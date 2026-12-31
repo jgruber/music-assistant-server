@@ -564,6 +564,32 @@ def test_detect_live_status_transitions_fires_scheduled_for_newly_announced_pend
     assert events == [(EventType.PODCAST_LIVE_SCHEDULED, after)]
 
 
+def test_detect_live_status_transitions_fires_scheduled_when_live_resets_to_pending() -> None:
+    """
+    An organizer resetting a live stream back to pending re-arms the SCHEDULED event.
+
+    Without this the frontend's listing badge + detail-page pinned row stay LIVE until the
+    listing cache TTL, because the tracker silently updates `_prev` without emitting any
+    event.
+    """
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    before = _live_episode(item_id="ep1", status=PodcastLiveStatus.LIVE, start=start)
+    after = _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=start)
+    assert list(detect_live_status_transitions([before], [after])) == [
+        (EventType.PODCAST_LIVE_SCHEDULED, after),
+    ]
+
+
+def test_detect_live_status_transitions_fires_scheduled_when_ended_resets_to_pending() -> None:
+    """A liveItem restarted after it ended (status flipped ended → pending) fires SCHEDULED."""
+    start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    before = _live_episode(item_id="ep1", status=PodcastLiveStatus.ENDED, start=start)
+    after = _live_episode(item_id="ep1", status=PodcastLiveStatus.PENDING, start=start)
+    assert list(detect_live_status_transitions([before], [after])) == [
+        (EventType.PODCAST_LIVE_SCHEDULED, after),
+    ]
+
+
 def test_detect_live_status_transitions_is_silent_when_status_unchanged() -> None:
     """An item whose status matches the previous refresh fires nothing."""
     start = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)

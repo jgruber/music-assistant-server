@@ -628,7 +628,9 @@ def detect_live_status_transitions(
     hand to ``mass.signal_event`` (object_id = episode.uri, data = episode).
 
     Three transitions fire:
-    * ``PODCAST_LIVE_SCHEDULED`` — a pending liveItem that was not in the previous feed.
+    * ``PODCAST_LIVE_SCHEDULED`` — a liveItem that is pending now and was not pending in
+      the previous feed (new announcement, or an organizer that reset a live/ended stream
+      back to pending).
     * ``PODCAST_LIVE_STARTED`` — an item that was pending (or unknown) and is now live.
     * ``PODCAST_LIVE_ENDED`` — an item that was pending or live and is now ended.
     An item that has stayed in the same status yields nothing. An item missing a stable
@@ -646,17 +648,15 @@ def detect_live_status_transitions(
         before_status = before.live_status if before is not None else None
         if episode.live_status is before_status:
             continue
-        if episode.live_status is PodcastLiveStatus.LIVE and before_status is not (
-            PodcastLiveStatus.LIVE
-        ):
+        if episode.live_status is PodcastLiveStatus.LIVE:
             yield EventType.PODCAST_LIVE_STARTED, episode
             continue
-        if episode.live_status is PodcastLiveStatus.ENDED and before_status is not (
-            PodcastLiveStatus.ENDED
-        ):
+        if episode.live_status is PodcastLiveStatus.ENDED:
             yield EventType.PODCAST_LIVE_ENDED, episode
             continue
-        if episode.live_status is PodcastLiveStatus.PENDING and before is None:
+        if episode.live_status is PodcastLiveStatus.PENDING:
+            # Covers a new announcement (before is None) as well as a LIVE / ENDED stream
+            # that was reset back to pending; same-status case was filtered above.
             yield EventType.PODCAST_LIVE_SCHEDULED, episode
 
 
