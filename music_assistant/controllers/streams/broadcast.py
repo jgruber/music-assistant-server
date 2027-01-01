@@ -12,9 +12,15 @@ the multi-second drift that makes group playback unusable.
 
 Design notes:
 
-- Late joiners receive bytes from the current live position, not from the start
-  of the upstream audio. They miss the prefix but stay sample-aligned with the
-  others, which is the trade-off any WHA-style target needs.
+- A **gather window** opens the broadcast. The producer task is spawned when the
+  first GET arrives, but it awaits a start signal before reading the first chunk
+  so the rest of the group's GETs (they trickle in over ~500 ms in practice) can
+  subscribe first. Every subscriber then receives byte 0 at the same wall-clock
+  moment, which is what keeps the members sample-aligned.
+- Initial burst is disabled at the encoder (`burst=0`) so the stream paces at
+  real time from byte 0. A late joiner that still arrives after the gather
+  window starts at the current live position instead of at byte 0, accepting a
+  small gap rather than breaking sync with the rest.
 - Per-subscriber bounded queues keep one slow renderer from holding back the
   rest: a subscriber that cannot keep up is disconnected while the others play
   on.
@@ -34,6 +40,14 @@ from logging import Logger
 # dropping it. A client still stalled past this is disconnected so the others
 # play on.
 SUBSCRIBER_QUEUE_DEPTH = 256
+
+# Seconds to hold the upstream producer after the first subscriber registers,
+# so the rest of the group's GETs can arrive and subscribe before byte 0 is
+# emitted. Observed spread for a 9-member Amazon WHA group is ~500 ms between
+# the first and last GET; 750 ms leaves margin without adding obtrusive
+# startup latency. A subscriber that still arrives after the gather window
+# closes joins at the current live position.
+GATHER_WINDOW_SECONDS = 0.75
 
 
 @dataclass
@@ -70,6 +84,9 @@ class FlowBroadcast:
         self._finished = False
         self._producer_task: asyncio.Task[None] | None = None
         self._cleanup: Callable[[], None] | None = None
+        # gates the producer; flipped by the gather window timer so byte 0 is
+        # emitted only after the rest of the group has had a chance to subscribe.
+        self._start_event = asyncio.Event()
 
     @property
     def finished(self) -> bool:
@@ -88,6 +105,10 @@ class FlowBroadcast:
     def attach_producer(self, task: asyncio.Task[None]) -> None:
         """Register the producer task so its lifetime can be tracked."""
         self._producer_task = task
+
+    def release_producer(self) -> None:
+        """Signal the producer that the gather window has closed and byte 0 may go out."""
+        self._start_event.set()
 
     async def subscribe(self) -> BroadcastSubscriber | None:
         """Add a subscriber. Returns None if the broadcast already finished."""
@@ -110,8 +131,12 @@ class FlowBroadcast:
 
         Drops subscribers whose queue is full; one slow renderer must never
         stall the others. Signals end of stream to every subscriber on return.
+
+        Holds back byte 0 until the gather window closes so every subscriber
+        receives the same first chunk at the same wall-clock moment.
         """
         try:
+            await self._start_event.wait()
             async for chunk in audio_bytes:
                 async with self._lock:
                     if not self._subscribers:
