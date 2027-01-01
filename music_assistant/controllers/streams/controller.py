@@ -93,10 +93,6 @@ from music_assistant.controllers.streams.audio_processing import (
     AudioProcessingManager,
     passthrough_output_plan,
 )
-from music_assistant.controllers.streams.broadcast import (
-    FlowBroadcast,
-    key_for_flow_request,
-)
 from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     CONF_BUFFER_SIZE,
@@ -354,12 +350,6 @@ class StreamsController(CoreController):
         self._active_output_streams = 0
         # owners (e.g. a plugin) that require the item boundaries of a queue mixed, by queue id
         self._boundary_mix_owners: dict[str, set[str]] = {}
-        # Live flow broadcasts, keyed by the stream URL path. Created the first time a
-        # GET arrives for a URL on a player that declares `shared_stream_url`; later GETs
-        # for the same URL join as subscribers and read from the same upstream tee. See
-        # the docstring in `streams/broadcast.py` for the full rationale.
-        self._flow_broadcasts: dict[str, FlowBroadcast] = {}
-        self._flow_broadcast_lock = asyncio.Lock()
 
     @property
     def audio_analysis(self) -> AudioAnalysisController:
@@ -1344,12 +1334,6 @@ class StreamsController(CoreController):
 
         if hls_part is not None:
             return await self._serve_live_flow(request, queue, start_queue_item, player, plan)
-
-        if player.shared_stream_url:
-            # concurrent hits of this URL (e.g. every member of an Amazon WHA group)
-            # are served from a single upstream tee, keeping them sample-aligned;
-            # see `streams/broadcast.py`.
-            return await self._serve_flow_broadcast(request, queue, start_queue_item, player, plan)
 
         resp, hold_lead_out = await self._stream_flow(
             request, queue, start_queue_item, player, queue_data, plan
@@ -2431,114 +2415,6 @@ class StreamsController(CoreController):
         if not self.mass.player_queues.flow_stream_finished(queue_id):
             self._queue_stream_requests.watch_lost_stream(request, queue_data, session_id, player)
         return resp, not cut_off and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks
-
-    async def _serve_flow_broadcast(
-        self,
-        request: web.Request,
-        queue: PlayerQueue,
-        start_queue_item: QueueItem,
-        player: PlayerProtocol,
-        plan: _FlowStreamPlan,
-    ) -> web.StreamResponse:
-        """
-        Serve a flow stream as a shared broadcast.
-
-        The first GET for a given URL creates the broadcast and spawns the upstream
-        producer (one audio input chain, one encoder); concurrent GETs join as
-        subscribers and read the same live byte stream. Sample-alignment across
-        subscribers is what the shared_stream_url flag is for - see the flag's
-        declaration on PlayerProtocol and the docstring in `streams/broadcast.py`.
-
-        :param request: The request of the renderer.
-        :param queue: The queue the flow stream plays.
-        :param start_queue_item: The item the flow stream starts with.
-        :param player: The protocol that renders the stream for the player.
-        :param plan: The formats and the mixing the flow stream is made with.
-        :return: A StreamResponse that writes the live broadcast bytes out to the client.
-        """
-        queue_id = request.match_info["queue_id"]
-        session_id = request.match_info["session_id"]
-        key = key_for_flow_request(request.match_info)
-
-        headers = {
-            **DEFAULT_STREAM_HEADERS,
-            "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_REALTIME,
-            "Content-Type": get_mime_type(plan.output_format.output_format_str),
-        }
-        resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        await resp.prepare(request)
-        if request.method != "GET":
-            return resp
-
-        async with self._flow_broadcast_lock:
-            broadcast = self._flow_broadcasts.get(key)
-            if broadcast is None or broadcast.finished:
-                broadcast = FlowBroadcast(key, self.logger)
-                self._flow_broadcasts[key] = broadcast
-                broadcast_key = key
-                broadcast_instance = broadcast
-
-                def _release_broadcast() -> None:
-                    self._flow_broadcasts.pop(broadcast_key, None)
-
-                def _consumer_connected() -> bool:
-                    return broadcast_instance.subscriber_count > 0
-
-                broadcast.set_cleanup(_release_broadcast)
-                self._update_audio_processing_context(
-                    queue=queue,
-                    queue_item=start_queue_item,
-                    pcm_format=plan.pcm_format,
-                    overlay_enabled=plan.mix_overlay,
-                    session_id=session_id,
-                )
-                flow_stream = self._flow_audio_input(
-                    queue,
-                    start_queue_item,
-                    plan.pcm_format,
-                    plan.mix_overlay,
-                    session_id,
-                    # keep producing as long as there is at least one subscriber
-                    _consumer_connected,
-                )
-                audio_bytes = self._player_encode(
-                    flow_stream,
-                    player,
-                    plan.pcm_format,
-                    plan.output_format,
-                    queue_id=queue_id,
-                    session_id=session_id,
-                    # same pacing as the single-client path so the encoder does not race
-                    pacing_args=output_pacing_args(),
-                )
-                producer_task = self.mass.create_task(
-                    broadcast.run_producer(audio_bytes),
-                    task_name=f"flow_broadcast:{key}",
-                )
-                broadcast.attach_producer(producer_task)
-                self.logger.info(
-                    "Starting broadcast flow stream for %s (key=%s)",
-                    queue.display_name,
-                    key,
-                )
-
-        sub = await broadcast.subscribe()
-        if sub is None:
-            # raced with the producer ending; return the empty 200 we already sent
-            return resp
-
-        try:
-            while True:
-                chunk = await sub.queue.get()
-                if chunk is None:
-                    break
-                try:
-                    await resp.write(chunk)
-                except ConnectionError:
-                    break
-        finally:
-            await broadcast.unsubscribe(sub)
-        return resp
 
     async def _write_flow_stream(
         self,

@@ -337,15 +337,6 @@ class PlayerProtocol(ABC):
     _attr_replaces_enqueued_media: bool = False
     # Set this on players that may stop at the end of an item instead of playing the next one.
     _attr_end_of_item_advance_delay: float | None = None
-    # Set this on players whose single stream URL is fetched independently by multiple
-    # rendering devices at once, where those devices MA does not model individually.
-    # Amazon WHA (Whole Home Audio) speaker groups are the canonical case: Amazon fans
-    # an AudioPlayer directive out to every member and each member opens its own GET
-    # for the URL. Without this flag the server would start a separate encoder per
-    # member, each streaming from track start at slightly different wall-clock times;
-    # with it the streams controller serves every concurrent hit of the same URL from
-    # one upstream tee, keeping the members sample-aligned.
-    _attr_shared_stream_url: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Warn once about a protocol class that overrides a deprecated property."""
@@ -435,17 +426,6 @@ class PlayerProtocol(ABC):
     def playback_state(self) -> PlaybackState:
         """Return the current playback state of the player."""
         return self._attr_playback_state
-
-    @property
-    def shared_stream_url(self) -> bool:
-        """
-        Return whether concurrent hits of the same stream URL should share one upstream.
-
-        Override for players whose single URL is fetched independently by multiple
-        rendering devices MA does not model individually (the Amazon WHA case); see
-        the `_attr_shared_stream_url` docstring.
-        """
-        return self._attr_shared_stream_url
 
     @property
     def requires_flow_mode(self) -> bool:
