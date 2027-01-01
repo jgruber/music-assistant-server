@@ -94,7 +94,6 @@ from music_assistant.controllers.streams.audio_processing import (
     passthrough_output_plan,
 )
 from music_assistant.controllers.streams.broadcast import (
-    GATHER_WINDOW_SECONDS,
     FlowBroadcast,
     key_for_flow_request,
 )
@@ -2509,31 +2508,18 @@ class StreamsController(CoreController):
                     plan.output_format,
                     queue_id=queue_id,
                     session_id=session_id,
-                    # no initial burst: every subscriber must receive byte 0 at
-                    # the same wall-clock, so pacing runs at real-time from the
-                    # first chunk. The gather window on the broadcast covers
-                    # subscriber jitter instead.
-                    pacing_args=output_pacing_args(burst=0),
+                    # same pacing as the single-client path so the encoder does not race
+                    pacing_args=output_pacing_args(),
                 )
                 producer_task = self.mass.create_task(
                     broadcast.run_producer(audio_bytes),
                     task_name=f"flow_broadcast:{key}",
                 )
                 broadcast.attach_producer(producer_task)
-
-                async def _release_after_gather(bc: FlowBroadcast = broadcast) -> None:
-                    await asyncio.sleep(GATHER_WINDOW_SECONDS)
-                    bc.release_producer()
-
-                self.mass.create_task(
-                    _release_after_gather(),
-                    task_name=f"flow_broadcast_gather:{key}",
-                )
                 self.logger.info(
-                    "Starting broadcast flow stream for %s (key=%s, gather=%.2fs)",
+                    "Starting broadcast flow stream for %s (key=%s)",
                     queue.display_name,
                     key,
-                    GATHER_WINDOW_SECONDS,
                 )
 
         sub = await broadcast.subscribe()
